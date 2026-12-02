@@ -97,9 +97,21 @@ curl -sS -X POST http://displays.hcf/v1/devices/pixoo-64/text \
 ```
 
 Fields: `text` (required, ≤512 chars), `color` (`#RRGGBB`), `font`, `speed`
-(0-100), `align` (`left`/`center`/`right`), `scroll`, `duration_seconds`,
-`repeat`, `stack`, `wakeup`, `icon`. Unknown fields are rejected so typos fail
-loudly. `stack`, `wakeup` and `icon` only apply to the Awtrix panel.
+(0-200, percent of the panel's own default scroll speed; 100 is default),
+`align` (`left`/`center`/`right`), `scroll`, `duration_seconds`, `repeat`,
+`stack`, `wakeup`, `icon`. Unknown fields are rejected so typos fail loudly.
+`stack`, `wakeup` and `icon` only apply to the Awtrix panel.
+
+Panel quirks the driver hides, but that callers should know about:
+
+- The Pixoo has no static text overlay: `Draw/SendHttpText` always scrolls
+  left, so `scroll:false` only documents intent. Anything longer than 64 px
+  keeps scrolling until it has passed.
+- The Pixoo ignores text while it is showing a clock face; the driver selects
+  the custom channel first, which is what makes the text appear.
+- Awtrix uppercases text by default (`textCase` 0 = the panel's global
+  setting). The driver sends text as typed only when you ask for it, so expect
+  uppercase unless you change that setting on the panel.
 
 Response codes: `200` displayed, `400` bad request, `401` bad token, `404`
 unknown device, `501` operation unsupported by that panel, `503` panel
@@ -115,7 +127,10 @@ curl -sS -X POST http://displays.hcf/v1/devices/pixoo-64/frames \
 ```
 
 Each frame must be `width*height*3` bytes of row-major RGB24 for the panel in
-the config (64x64 for the Pixoo-64). Up to 256 frames per request.
+the config (64x64 for the Pixoo-64). The Pixoo firmware tolerates at most **40
+frames** per upload; the driver rejects more rather than letting the panel
+crash. The Pixoo also stops answering after roughly 300 updates, which is why
+every write resets its buffer first.
 
 ## Local development
 

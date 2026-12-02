@@ -6,8 +6,14 @@
 // non-zero error_code means the command was rejected and the panel keeps
 // showing the previous frame.
 //
-// The panel only renders one of its built-in channels, so text and animation
-// must be written to the custom channel first (Channel/SelectIndex 0).
+// Two firmware behaviours drive the shape of this driver:
+//
+//   - Text is an overlay on the drawing buffer, so the panel must be on its
+//     custom channel and the buffer must be reset before new content. Text
+//     sent while a clock face is showing is silently ignored.
+//   - The panel caches aggressively and stops answering after roughly 300
+//     updates; a periodic Draw/ResetHttpGifId (which every write here does)
+//     keeps it alive.
 package pixoo
 
 import (
@@ -25,9 +31,23 @@ import (
 	"github.com/csubj/displays/internal/device"
 )
 
-// customChannel is the Pixoo channel that shows locally pushed content. The
-// vendor app calls it "Custom"; every local-API write targets it.
-const customChannel = 0
+const (
+	// customChannel is the Pixoo channel that shows locally pushed content.
+	// The vendor app calls it "Custom"; every local-API write targets it.
+	customChannel = 0
+
+	// maxFrames is the animation length the firmware tolerates. Longer uploads
+	// have been reported to crash the panel, so refuse them here instead.
+	maxFrames = 40
+
+	// defaultFont is the medium bitmap font. Higher ids vary by firmware and
+	// some crash on certain characters.
+	defaultFont = 2
+
+	// fontPixelHeight is the line height of defaultFont, used to centre the
+	// text vertically.
+	fontPixelHeight = 16
+)
 
 type Client struct {
 	name    string
@@ -42,7 +62,7 @@ type Client struct {
 	mu sync.Mutex
 
 	// textID rotates so consecutive messages replace each other instead of
-	// piling up in the panel's text slots.
+	// piling up in the panel's 20 text slots.
 	textID atomic.Int32
 	// picID identifies an uploaded animation.
 	picID atomic.Int32
@@ -82,8 +102,6 @@ func (c *Client) Size() (int, int)  { return c.width, c.height }
 type response struct {
 	ErrorCode   int `json:"error_code"`
 	ReturnValue int `json:"ReturnValue"`
-	// Some firmware answers with ErrorCode spelled differently; keep both.
-	ErrCode int `json:"ErrorCode"`
 }
 
 // post sends one command envelope and checks the panel's error code.
@@ -116,12 +134,8 @@ func (c *Client) post(ctx context.Context, payload any) error {
 	if err := json.Unmarshal(raw, &r); err != nil {
 		return fmt.Errorf("pixoo %s: decode response %q: %w", c.name, strings.TrimSpace(string(raw)), err)
 	}
-	if r.ErrorCode != 0 || r.ErrCode != 0 {
-		code := r.ErrorCode
-		if code == 0 {
-			code = r.ErrCode
-		}
-		return fmt.Errorf("pixoo %s: device rejected command (error_code %d)", c.name, code)
+	if r.ErrorCode != 0 {
+		return fmt.Errorf("pixoo %s: device rejected command (error_code %d)", c.name, r.ErrorCode)
 	}
 	return nil
 }
@@ -134,7 +148,7 @@ func (c *Client) selectChannel(ctx context.Context) error {
 	})
 }
 
-// resetBuffer clears the custom channel's buffer (and any uploaded GIF).
+// resetBuffer clears the custom channel's drawing buffer and any uploaded GIF.
 func (c *Client) resetBuffer(ctx context.Context) error {
 	return c.post(ctx, map[string]any{"Command": "Draw/ResetHttpGifId"})
 }
@@ -150,7 +164,27 @@ func alignCode(a device.Align) int {
 	}
 }
 
+// scrollSpeedMS converts the driver-neutral "percent of default scroll speed"
+// into the firmware's millisecond-per-step value (lower is faster). 100% maps
+// to the 50 ms the vendor examples use.
+func scrollSpeedMS(percent int) int {
+	if percent <= 0 {
+		percent = 100
+	}
+	ms := 5000 / percent
+	if ms < 10 {
+		ms = 10
+	}
+	if ms > 1000 {
+		ms = 1000
+	}
+	return ms
+}
+
 // SendText draws text on the custom channel.
+//
+// The Pixoo has no truly static text overlay on this channel: SendHttpText
+// always scrolls the string, so Scroll only documents intent here.
 func (c *Client) SendText(ctx context.Context, t device.Text) error {
 	if strings.TrimSpace(t.Text) == "" {
 		return c.Clear(ctx)
@@ -163,16 +197,7 @@ func (c *Client) SendText(ctx context.Context, t device.Text) error {
 
 	font := t.Font
 	if font <= 0 {
-		font = 2 // 16px bitmap font; readable at 64x64 from across a room
-	}
-	speed := t.Speed
-	if speed <= 0 {
-		speed = 60
-	}
-	// Movement is 0 for a static line and 1 for a scrolling one.
-	movement := 0
-	if t.Scroll {
-		movement = 1
+		font = defaultFont
 	}
 
 	c.mu.Lock()
@@ -189,31 +214,39 @@ func (c *Client) SendText(ctx context.Context, t device.Text) error {
 	return c.post(ctx, struct {
 		Command    string `json:"Command"`
 		TextID     int    `json:"TextId"`
-		TextString string `json:"TextString"`
-		Font       int    `json:"Font"`
-		Speed      int    `json:"Speed"`
-		Color      string `json:"Color"`
-		Align      int    `json:"Align"`
+		X          int    `json:"x"`
+		Y          int    `json:"y"`
+		Dir        int    `json:"dir"`
+		Font       int    `json:"font"`
 		TextWidth  int    `json:"TextWidth"`
-		Movement   int    `json:"Movement"`
+		Speed      int    `json:"speed"`
+		TextString string `json:"TextString"`
+		Color      string `json:"color"`
+		Align      int    `json:"align"`
 	}{
 		Command:    "Draw/SendHttpText",
 		TextID:     id,
-		TextString: t.Text,
+		X:          0,
+		Y:          (c.height - fontPixelHeight) / 2,
+		Dir:        0, // 0 = scroll left; only left-scrolling is reliable
 		Font:       font,
-		Speed:      speed,
+		TextWidth:  c.width,
+		Speed:      scrollSpeedMS(t.Speed),
+		TextString: t.Text,
 		Color:      color,
 		Align:      alignCode(t.Align),
-		TextWidth:  c.width,
-		Movement:   movement,
 	})
 }
 
-// Clear blanks the custom channel.
+// Clear blanks the custom channel: it drops the text overlay and resets the
+// drawing buffer so a stuck frame does not survive.
 func (c *Client) Clear(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if err := c.selectChannel(ctx); err != nil {
+		return err
+	}
+	if err := c.post(ctx, map[string]any{"Command": "Draw/ClearHttpText"}); err != nil {
 		return err
 	}
 	return c.resetBuffer(ctx)
@@ -246,6 +279,10 @@ func (c *Client) SendFrames(ctx context.Context, frames []device.Frame, frameDel
 	if len(frames) == 0 {
 		return c.Clear(ctx)
 	}
+	if len(frames) > maxFrames {
+		return fmt.Errorf("pixoo %s: %d frames exceeds the firmware limit of %d",
+			c.name, len(frames), maxFrames)
+	}
 	for i, f := range frames {
 		if f.Width != c.width || f.Height != c.height {
 			return fmt.Errorf("pixoo %s: frame %d is %dx%d, panel is %dx%d",
@@ -260,7 +297,6 @@ func (c *Client) SendFrames(ctx context.Context, frames []device.Frame, frameDel
 	if frameDelayMS <= 0 {
 		frameDelayMS = 100
 	}
-	// PicSpeed is a delay in milliseconds, capped by the firmware.
 	if frameDelayMS > 1000 {
 		frameDelayMS = 1000
 	}

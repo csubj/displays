@@ -125,6 +125,8 @@ func (c *Client) SendText(ctx context.Context, t device.Text) error {
 		}
 		p.Color = []int{r, g, b}
 	}
+	// Awtrix takes a percentage of its own scroll speed, so the neutral
+	// "percent of default" value passes straight through.
 	if t.Speed > 0 {
 		p.ScrollSpeed = t.Speed
 	}

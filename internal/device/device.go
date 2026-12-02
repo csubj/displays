@@ -54,7 +54,10 @@ type Text struct {
 	Color string
 	// Font is a driver-specific font id. 0 means default.
 	Font int
-	// Speed is the scroll speed 0-100. 0 means default.
+	// Speed is the scroll speed as a percentage of the panel's own default
+	// (100 = default, 200 = twice as fast, 50 = half). 0 means default. The
+	// Pixoo driver converts this to the firmware's millisecond step delay;
+	// Awtrix takes the percentage directly.
 	Speed int
 	// Align places the text when Scroll is false.
 	Align Align

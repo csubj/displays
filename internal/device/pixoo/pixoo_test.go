@@ -74,17 +74,23 @@ func TestSendTextSequence(t *testing.T) {
 	if s, _ := text["TextString"].(string); s != "Front door open" {
 		t.Errorf("TextString = %q", s)
 	}
-	if s, _ := text["Color"].(string); s != "#00FF00" {
+	if s, _ := text["color"].(string); s != "#00FF00" {
 		t.Errorf("Color = %q, want #00FF00", s)
 	}
-	if a, _ := text["Align"].(float64); a != 2 {
+	if a, _ := text["align"].(float64); a != 2 {
 		t.Errorf("Align = %v, want 2 (center)", a)
 	}
 	if w, _ := text["TextWidth"].(float64); w != 64 {
 		t.Errorf("TextWidth = %v, want 64", w)
 	}
-	if m, _ := text["Movement"].(float64); m != 0 {
-		t.Errorf("Movement = %v, want 0 for static text", m)
+	if d, _ := text["dir"].(float64); d != 0 {
+		t.Errorf("dir = %v, want 0 (scroll left)", d)
+	}
+	if f, _ := text["font"].(float64); f != 2 {
+		t.Errorf("font = %v, want 2 (medium)", f)
+	}
+	if sp, _ := text["speed"].(float64); sp != 50 {
+		t.Errorf("speed = %v, want 50 ms for the default 100%%", sp)
 	}
 	for _, c := range cmds {
 		if c.method != http.MethodPost || c.path != "/post" {
@@ -93,15 +99,33 @@ func TestSendTextSequence(t *testing.T) {
 	}
 }
 
-func TestSendTextScroll(t *testing.T) {
+func TestScrollSpeedMapping(t *testing.T) {
 	srv, got := newFakePanel(t, 0)
 	c := newClient(t, srv)
-	if err := c.SendText(context.Background(), device.Text{Text: "hello", Scroll: true}); err != nil {
+	// 200% of default speed must halve the millisecond delay.
+	if err := c.SendText(context.Background(), device.Text{Text: "hello", Speed: 200}); err != nil {
 		t.Fatalf("SendText: %v", err)
 	}
 	last := (*got)[len(*got)-1].body
-	if m, _ := last["Movement"].(float64); m != 1 {
-		t.Errorf("Movement = %v, want 1 for scrolling text", m)
+	if sp, _ := last["speed"].(float64); sp != 25 {
+		t.Errorf("speed = %v, want 25 ms at 200%%", sp)
+	}
+}
+
+func TestClearSequence(t *testing.T) {
+	srv, got := newFakePanel(t, 0)
+	c := newClient(t, srv)
+	if err := c.Clear(context.Background()); err != nil {
+		t.Fatalf("Clear: %v", err)
+	}
+	cmds := []string{}
+	for _, req := range *got {
+		cmd, _ := req.body["Command"].(string)
+		cmds = append(cmds, cmd)
+	}
+	want := []string{"Channel/SelectIndex", "Draw/ClearHttpText", "Draw/ResetHttpGifId"}
+	if strings.Join(cmds, ",") != strings.Join(want, ",") {
+		t.Errorf("commands = %v, want %v", cmds, want)
 	}
 }
 
@@ -147,6 +171,19 @@ func TestSendFrames(t *testing.T) {
 	}
 	if d, _ := f0["PicData"].(string); d == "" {
 		t.Error("PicData is empty")
+	}
+}
+
+func TestSendFramesRejectsTooMany(t *testing.T) {
+	srv, _ := newFakePanel(t, 0)
+	c := newClient(t, srv)
+	frames := make([]device.Frame, maxFrames+1)
+	for i := range frames {
+		frames[i] = device.Frame{Width: 64, Height: 64, Pixels: make([]byte, 64*64*3)}
+	}
+	err := c.SendFrames(context.Background(), frames, 0)
+	if err == nil || !strings.Contains(err.Error(), "firmware limit") {
+		t.Fatalf("err = %v, want frame-count rejection", err)
 	}
 }
 

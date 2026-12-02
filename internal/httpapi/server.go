@@ -168,6 +168,10 @@ func (s *Server) handleText(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("text exceeds %d characters", maxTextRunes))
 		return
 	}
+	if req.Speed < 0 || req.Speed > 200 {
+		writeError(w, http.StatusBadRequest, "speed must be 0-200 (percent of the panel's default scroll speed)")
+		return
+	}
 	switch req.Align {
 	case "", device.AlignLeft, device.AlignCenter, device.AlignRight:
 	default:
