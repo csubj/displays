@@ -111,7 +111,10 @@ func (c *Client) SendText(ctx context.Context, t device.Text) error {
 		return c.Clear(ctx)
 	}
 	p := notifyPayload{
-		Text:     text,
+		Text: text,
+		// 2 = show exactly as sent. Without it the panel applies its global
+		// UPPERCASE setting (on by default) and the caller's casing is lost.
+		TextCase: 2,
 		Icon:     t.Icon,
 		Duration: t.DurationSeconds,
 		Repeat:   t.Repeat,

@@ -109,9 +109,9 @@ Panel quirks the driver hides, but that callers should know about:
   keeps scrolling until it has passed.
 - The Pixoo ignores text while it is showing a clock face; the driver selects
   the custom channel first, which is what makes the text appear.
-- Awtrix uppercases text by default (`textCase` 0 = the panel's global
-  setting). The driver sends text as typed only when you ask for it, so expect
-  uppercase unless you change that setting on the panel.
+- Awtrix uppercases text by default through a global panel setting. The driver
+  sends `textCase: 2` so text shows exactly as sent, whatever the panel's
+  global setting is.
 
 Response codes: `200` displayed, `400` bad request, `401` bad token, `404`
 unknown device, `501` operation unsupported by that panel, `503` panel

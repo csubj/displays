@@ -78,6 +78,9 @@ func TestSendText(t *testing.T) {
 	if i, _ := req.body["icon"].(string); i != "61701" {
 		t.Errorf("icon = %q", i)
 	}
+	if tc, _ := req.body["textCase"].(float64); tc != 2 {
+		t.Errorf("textCase = %v, want 2 (show as sent)", tc)
+	}
 }
 
 func TestSetBrightness(t *testing.T) {
