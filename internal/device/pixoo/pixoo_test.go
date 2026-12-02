@@ -58,11 +58,11 @@ func TestSendTextSequence(t *testing.T) {
 	if len(cmds) != 3 {
 		t.Fatalf("expected 3 requests (select channel, reset, text), got %d", len(cmds))
 	}
-	if cmd, _ := cmds[0].body["Command"].(string); cmd != "Channel/SelectIndex" {
-		t.Errorf("first command = %q, want Channel/SelectIndex", cmd)
+	if cmd, _ := cmds[0].body["Command"].(string); cmd != "Channel/SetIndex" {
+		t.Errorf("first command = %q, want Channel/SetIndex", cmd)
 	}
-	if idx, _ := cmds[0].body["SelectIndex"].(float64); idx != 0 {
-		t.Errorf("SelectIndex = %v, want 0", idx)
+	if idx, _ := cmds[0].body["SelectIndex"].(float64); idx != customChannel {
+		t.Errorf("SelectIndex = %v, want %d (custom)", idx, customChannel)
 	}
 	if cmd, _ := cmds[1].body["Command"].(string); cmd != "Draw/ResetHttpGifId" {
 		t.Errorf("second command = %q, want Draw/ResetHttpGifId", cmd)
@@ -123,7 +123,7 @@ func TestClearSequence(t *testing.T) {
 		cmd, _ := req.body["Command"].(string)
 		cmds = append(cmds, cmd)
 	}
-	want := []string{"Channel/SelectIndex", "Draw/ClearHttpText", "Draw/ResetHttpGifId"}
+	want := []string{"Channel/SetIndex", "Draw/ClearHttpText", "Draw/ResetHttpGifId"}
 	if strings.Join(cmds, ",") != strings.Join(want, ",") {
 		t.Errorf("commands = %v, want %v", cmds, want)
 	}

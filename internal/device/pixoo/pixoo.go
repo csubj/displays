@@ -27,14 +27,17 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/csubj/displays/internal/device"
 )
 
 const (
 	// customChannel is the Pixoo channel that shows locally pushed content.
-	// The vendor app calls it "Custom"; every local-API write targets it.
-	customChannel = 0
+	// Channel indices are 0=Faces, 1=Cloud, 2=Visualizer, 3=Custom; the
+	// maintained client toolkit reports 3 as the channel that renders
+	// Draw/SendHttpText and Draw/SendHttpGif output.
+	customChannel = 3
 
 	// maxFrames is the animation length the firmware tolerates. Longer uploads
 	// have been reported to crash the panel, so refuse them here instead.
@@ -47,6 +50,11 @@ const (
 	// fontPixelHeight is the line height of defaultFont, used to centre the
 	// text vertically.
 	fontPixelHeight = 16
+
+	// minWriteGap paces requests to the panel. Its renderer is single
+	// threaded: bursts are dropped without an error, and the display has been
+	// observed to freeze after ~300 consecutive pushes.
+	minWriteGap = 200 * time.Millisecond
 )
 
 type Client struct {
@@ -66,6 +74,10 @@ type Client struct {
 	textID atomic.Int32
 	// picID identifies an uploaded animation.
 	picID atomic.Int32
+
+	// lastWrite is the start time of the most recent request, used by pace to
+	// keep writes inside minWriteGap.
+	lastWrite time.Time
 }
 
 // New builds a client for one Pixoo panel.
@@ -104,8 +116,26 @@ type response struct {
 	ReturnValue int `json:"ReturnValue"`
 }
 
+// pace waits out minWriteGap since the previous request. Callers hold c.mu.
+func (c *Client) pace(ctx context.Context) error {
+	if !c.lastWrite.IsZero() {
+		if wait := minWriteGap - time.Since(c.lastWrite); wait > 0 {
+			select {
+			case <-time.After(wait):
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+	}
+	c.lastWrite = time.Now()
+	return nil
+}
+
 // post sends one command envelope and checks the panel's error code.
 func (c *Client) post(ctx context.Context, payload any) error {
+	if err := c.pace(ctx); err != nil {
+		return err
+	}
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("pixoo %s: encode: %w", c.name, err)
@@ -115,6 +145,9 @@ func (c *Client) post(ctx context.Context, payload any) error {
 		return fmt.Errorf("pixoo %s: build request: %w", c.name, err)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	// The embedded server does not reliably honour keep-alive; ask for a fresh
+	// connection per command (the client also disables keep-alives).
+	req.Header.Set("Connection", "close")
 
 	resp, err := c.hc.Do(req)
 	if err != nil {
@@ -140,10 +173,12 @@ func (c *Client) post(ctx context.Context, payload any) error {
 	return nil
 }
 
-// selectChannel switches the panel to the custom channel.
+// selectChannel switches the panel to the custom channel. Content pushed over
+// the local API only renders on that channel; if the user swipes to the clock
+// face the text disappears until this runs again.
 func (c *Client) selectChannel(ctx context.Context) error {
 	return c.post(ctx, map[string]any{
-		"Command":     "Channel/SelectIndex",
+		"Command":     "Channel/SetIndex",
 		"SelectIndex": customChannel,
 	})
 }
@@ -265,11 +300,12 @@ func (c *Client) SetBrightness(ctx context.Context, percent int) error {
 	})
 }
 
-// Probe reads the custom channel's GIF id, which is a no-op for the display.
+// Probe asks for the current channel index, which is a read-only command and
+// also proves the peer on this IP speaks the Divoom API.
 func (c *Client) Probe(ctx context.Context) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.post(ctx, map[string]any{"Command": "Draw/GetHttpGifId"})
+	return c.post(ctx, map[string]any{"Command": "Channel/GetIndex"})
 }
 
 // SendFrames uploads an animation frame by frame. Each frame must be raw RGB24

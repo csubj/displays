@@ -33,6 +33,15 @@ panel.
 5. The panel answers the vendor's local HTTP API on port 80 (`POST /post` with
    a JSON `Command` envelope). No account, cloud round-trip or token is needed
    for text, brightness or frame upload.
+6. Content pushed this way only renders on the panel's **custom channel**
+   (index 3); the driver selects it before every write. If someone swipes the
+   panel to a clock face, the next write brings the custom channel back.
+
+Divoom's cloud endpoint `Device/ReturnSameLANDevice` is the only discovery
+mechanism the vendor exposes, and it matches on the *caller's* public IP. A pod
+egressing through a different NAT than the phone used at pairing time gets an
+empty list even though the panel is reachable — another reason to pin the
+address rather than discover it.
 
 ### Ulanzi TC002
 
@@ -170,7 +179,31 @@ curl -sS http://displays.hcf/v1/devices?probe=1 -H 'Authorization: Bearer <token
 ```
 
 If `probe=1` reports a panel offline, check the DHCP reservation first, then
-the NetworkPolicy IP.
+the NetworkPolicy IP. The probe is a read-only command on each panel
+(`Channel/GetIndex` for the Pixoo, `GET /api/stats` for Awtrix), so it also
+proves the IP still points at the right kind of device.
+
+## Device behaviour worth knowing before you build on this
+
+- **Pixoo writes are paced.** The panel's renderer is single-threaded and drops
+  bursts without an error, and has been observed to freeze after roughly 300
+  consecutive pushes. The driver keeps at least 200 ms between commands and
+  resets the drawing buffer before each write. A 40-frame animation therefore
+  takes ~8 s to upload.
+- **Animations have two paths.** Frame-by-frame `Draw/SendHttpGif` (what this
+  service does, ≤40 frames) or `Device/PlayTFGif` with `FileType: 2`, which
+  hands the panel a URL to download and loop — no frame ceiling, but it returns
+  `error_code: 0` even when the download fails, so it needs an out-of-band
+  check. Not wired up here yet.
+- **Awtrix has no raw-pixel API.** Animation on the TC002 means `/api/custom`
+  apps (persistent, re-rendering) or uploading an 8×8 GIF icon to the device's
+  icon folder. That is the shape the Awtrix `Framer` implementation should take.
+- **Neither panel speaks TLS**, so the device hop stays plain HTTP inside the
+  LAN and the ingress is the only TLS boundary.
+
+Research notes with per-claim source links, including the conflicts between
+sources and which one this implementation followed, are in
+[`docs/research/display-devices-apis.md`](docs/research/display-devices-apis.md).
 
 ## Layout
 
