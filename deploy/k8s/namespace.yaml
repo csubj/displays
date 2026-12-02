@@ -1,0 +1,7 @@
+# Namespace for the pixel-panel control plane.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: displays
+  labels:
+    app.kubernetes.io/part-of: hcf-infra

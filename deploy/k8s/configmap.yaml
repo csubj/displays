@@ -1,0 +1,39 @@
+# Device inventory for displayd.
+#
+# Replace the addresses with the DHCP reservations you created on the UDM Pro
+# (Client Devices -> [device] -> Settings -> Fixed IP Address). The service
+# talks to the panels by IP: NetworkPolicy cannot select by DNS name, and a
+# hostname would also need CoreDNS to forward to the LAN resolver.
+#
+# The API token is NOT here; it comes from the displays-api Secret as
+# DISPLAYS_API_TOKEN (see deployment.yaml).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: displays-config
+  labels:
+    app.kubernetes.io/name: displays
+    app.kubernetes.io/part-of: hcf-infra
+data:
+  config.json: |
+    {
+      "listen": ":8080",
+      "devices": [
+        {
+          "name": "pixoo-64",
+          "kind": "pixoo",
+          "address": "10.0.0.61",
+          "width": 64,
+          "height": 64,
+          "timeout_seconds": 5
+        },
+        {
+          "name": "tc002",
+          "kind": "awtrix",
+          "address": "10.0.0.62",
+          "width": 32,
+          "height": 8,
+          "timeout_seconds": 5
+        }
+      ]
+    }

@@ -1,0 +1,21 @@
+{
+  "listen": ":8080",
+  "devices": [
+    {
+      "name": "pixoo-64",
+      "kind": "pixoo",
+      "address": "10.0.0.61",
+      "width": 64,
+      "height": 64,
+      "timeout_seconds": 5
+    },
+    {
+      "name": "tc002",
+      "kind": "awtrix",
+      "address": "10.0.0.62",
+      "width": 32,
+      "height": 8,
+      "timeout_seconds": 5
+    }
+  ]
+}

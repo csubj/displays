@@ -1,0 +1,50 @@
+# Egress allowlist for displayd.
+#
+# This pod's entire purpose is reaching two physical panels on the LAN, so
+# without a policy it could also reach the UDM Pro, the Synology, every node's
+# SSH port and every other namespace's ClusterIPs. k3s enforces NetworkPolicy
+# (its controller runs; only servicelb is disabled in inventory.yml).
+#
+# NetworkPolicy is evaluated after DNAT, and these destinations are ordinary
+# LAN addresses, so ipBlock on the panel IP is the correct selector. Pin both
+# addresses to the DHCP reservations in configmap.yaml — if a panel moves,
+# this rule is the thing to update, and the failure shows up as 503 from
+# /v1/devices/<name>.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: displays-egress
+  labels:
+    app.kubernetes.io/name: displays
+    app.kubernetes.io/part-of: hcf-infra
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: displays
+  policyTypes:
+    - Egress
+  egress:
+    # Divoom Pixoo-64 local API (plain HTTP, port 80).
+    - to:
+        - ipBlock:
+            cidr: 10.0.0.61/32
+      ports:
+        - protocol: TCP
+          port: 80
+    # Ulanzi TC002 running Awtrix 3 (plain HTTP, port 80).
+    - to:
+        - ipBlock:
+            cidr: 10.0.0.62/32
+      ports:
+        - protocol: TCP
+          port: 80
+    # CoreDNS, for the rare hostname-based device address.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
