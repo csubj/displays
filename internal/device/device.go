@@ -5,7 +5,7 @@
 //
 //   - Divoom Pixoo-64: the vendor's "local API" (POST http://<ip>/post with a
 //     JSON envelope containing a Command string).
-//   - Ulanzi TC002: Awtrix 3 custom firmware (POST http://<ip>/api/notify).
+//   - Ulanzi TC002: Awtrix NG custom firmware (POST http://<ip>/api/v1/notifications).
 //
 // Both devices are single-client, single-frame and memory-constrained. Nothing
 // here retries a write on its own; callers that care must retry, and every
@@ -25,7 +25,7 @@ type Kind string
 
 const (
 	KindPixoo  Kind = "pixoo"  // Divoom Pixoo-64 / Pixoo-Max local API
-	KindAwtrix Kind = "awtrix" // Ulanzi TC001/TC002 running Awtrix 3
+	KindAwtrix Kind = "awtrix" // Ulanzi TC001/TC002 running Awtrix NG
 )
 
 // ErrUnsupported is returned by a driver that cannot honour a request (for
@@ -64,9 +64,10 @@ type Text struct {
 	// Scroll makes the text move across the panel.
 	Scroll bool
 	// DurationSeconds is how long the message stays up. 0 means the panel's
-	// own default (Awtrix: one cycle; Pixoo: until replaced).
+	// own default (Awtrix NG: its app duration setting; Pixoo: until replaced).
 	DurationSeconds int
-	// Repeat is how many times to repeat the message. 0 means once.
+	// Repeat is how many times the message repeats. 0 means once: Awtrix NG
+	// then keeps it up for DurationSeconds instead of counting runs.
 	Repeat int
 	// Stack queues the message behind the current one instead of replacing it
 	// (Awtrix only).
@@ -94,7 +95,8 @@ type Config struct {
 	// reservation so it never moves.
 	Address string `json:"address"`
 	// Width and Height describe the panel's matrix. Pixoo-64 is 64x64; a
-	// TC001/TC002 running Awtrix 3 is 32x8.
+	// TC001 running Awtrix NG is 32x8. A TC002 shows 52x16 natively and draws
+	// 32x8 pushed apps at double size, so 32x8 keeps one config shape for both.
 	Width  int `json:"width"`
 	Height int `json:"height"`
 	// Timeout bounds a single HTTP call to the panel. Default 5s.
@@ -107,7 +109,9 @@ type Device interface {
 	Kind() Kind
 	// SendText draws (or scrolls) text on the panel.
 	SendText(ctx context.Context, t Text) error
-	// Clear removes whatever is currently on the panel.
+	// Clear removes whatever is currently on the panel. A panel that falls
+	// back to its own app rotation afterwards (Awtrix NG) may show its clock
+	// face instead of a blank matrix.
 	Clear(ctx context.Context) error
 	// SetBrightness sets panel brightness 0-100.
 	SetBrightness(ctx context.Context, percent int) error
@@ -119,8 +123,31 @@ type Device interface {
 // It is deliberately separate from Device so animation support can land per
 // driver without changing the text path.
 type Framer interface {
+	// Size is the panel's matrix, which is the only geometry an uploaded
+	// frame may have.
+	Size() (width, height int)
+	// MaxFrames is the longest animation the firmware accepts. Uploads longer
+	// than this have been reported to crash or wedge the panel.
+	MaxFrames() int
 	// SendFrames uploads an animation and starts playing it.
 	SendFrames(ctx context.Context, frames []Frame, frameDelayMS int) error
+}
+
+// GIF is a request to play an animation by reference rather than by uploading
+// its pixels: the panel fetches and loops the file itself.
+type GIF struct {
+	// URL is an absolute http(s) address the panel can reach. The panel
+	// downloads on its own, so the host has to be on the panel's LAN or
+	// reachable from it — a cluster-internal Service name will not do.
+	URL string
+}
+
+// GIFPlayer is implemented by panels that can hand a URL to their own
+// renderer. It is separate from Framer because the two paths have different
+// failure modes: a frame upload is confirmed frame by frame, while a GIF URL
+// is acknowledged before the panel has fetched anything.
+type GIFPlayer interface {
+	PlayGIF(ctx context.Context, g GIF) error
 }
 
 // Normalize fills defaults and validates a config entry.

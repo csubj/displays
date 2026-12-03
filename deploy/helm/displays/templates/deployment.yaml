@@ -1,32 +1,31 @@
-# displayd — the only thing in the cluster that talks to the panels.
-#
-# Recreate + 1 replica on purpose: two pods would interleave writes on a panel
-# that serves one request at a time, so the last writer wins at random. The
-# panels hold no cluster state, so a restart just blanks the display until the
-# next event.
+{{- /*
+Fixed, not values: one replica + Recreate (two pods would interleave writes on
+a single-client panel), the non-root/read-only security contexts, and keeping
+off the memory-tight GPU nodes.
+*/ -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: displays
+  name: {{ include "displays.fullname" . }}
   labels:
-    app.kubernetes.io/name: displays
-    app.kubernetes.io/component: device-bridge
-    app.kubernetes.io/part-of: hcf-infra
+    {{- include "displays.labels" . | nindent 4 }}
 spec:
   replicas: 1
   strategy:
     type: Recreate
   selector:
     matchLabels:
-      app.kubernetes.io/name: displays
+      {{- include "displays.selectorLabels" . | nindent 6 }}
   template:
     metadata:
       labels:
-        app.kubernetes.io/name: displays
-        app.kubernetes.io/component: device-bridge
+        {{- include "displays.labels" . | nindent 8 }}
+      annotations:
+        checksum/config: {{ include "displays.config" . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
     spec:
-      # No node pinning needed: any node can reach the 10.0.0.0/24 LAN. Keep it
-      # off the GPU nodes, which are already memory-tight.
       affinity:
         nodeAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
@@ -42,25 +41,25 @@ spec:
           type: RuntimeDefault
       containers:
         - name: displayd
-          image: ghcr.io/csubj/displays:0.1.0
-          imagePullPolicy: IfNotPresent
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
           args: ["-config", "/etc/displays/config.json"]
           ports:
             - name: http
               containerPort: 8080
+          {{- with .Values.apiToken }}
+          {{- if .existingSecret }}
           env:
             - name: DISPLAYS_API_TOKEN
               valueFrom:
                 secretKeyRef:
-                  name: displays-api
-                  key: token
+                  name: {{ .existingSecret }}
+                  key: {{ .key }}
                   optional: true
+          {{- end }}
+          {{- end }}
           resources:
-            requests:
-              cpu: 10m
-              memory: 24Mi
-            limits:
-              memory: 64Mi
+            {{- toYaml .Values.resources | nindent 12 }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -84,4 +83,4 @@ spec:
       volumes:
         - name: config
           configMap:
-            name: displays-config
+            name: {{ include "displays.fullname" . }}-config

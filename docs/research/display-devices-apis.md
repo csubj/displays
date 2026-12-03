@@ -19,16 +19,16 @@ blog posts are relied on anywhere; where only third-party evidence exists it say
 
 ## 1. Capability matrix
 
-| | **Divoom Pixoo-64** | **Ulanzi TC002 (Awtrix 3)** |
+| | **Divoom Pixoo-64** | **Ulanzi TC002 (Awtrix NG)** |
 | --- | --- | --- |
-| Pairing | Official Divoom app ("Divoom" iOS/Android), device add → WiFi credentials. 2.4 GHz only (vendor FAQ). IP is surfaced in the app's device info page ⚠. | Stock firmware = app/cloud. After flashing Awtrix 3: captive-portal AP on first boot, then a web UI on the device IP. |
-| Transport | LAN: `POST http://<ip>/post`, `application/json`, no auth. Also cloud `https://app.divoom-gz.com`. | LAN: `POST http://<ip>/api/<cmd>`, `application/json`, optional HTTP basic auth. Also MQTT (`awtrix_<id>/cmd/...`). |
-| Text endpoint | `{"Command":"Draw/SendHttpText", ...}` on `/post` | `POST /api/notify` with `{"text": "..."}` |
-| Animation endpoint | `Draw/ResetHttpGifId` → `Draw/GetHttpGifId` → chunked `Draw/SendHttpGif` (base64 GIF) | `POST /api/custom` (draw/bar/line/graph/pixel directives) or an animated 8×8 `icon` GIF; no arbitrary-size animation |
-| Auth | None on LAN. Cloud needs `DeviceId` + `DeviceToken`. | None by default; optional basic auth in settings ⚠. |
-| Canvas | 64×64 | 32×8 (TC001/TC002 family) ⚠ verify on the unit |
-| Hard limits | Payload/rate limits are **not documented**; community clients throttle. GIF chunking required. | Fixed 32×8 canvas, text scrolls; notify `duration`/`repeat` govern lifetime. |
-| Primary sources | [Divoom API doc](https://doc.divoom-gz.com/), [node-divoom-timebox-evo `docs/API.md`](https://github.com/RomRider/node-divoom-timebox-evo/blob/master/docs/API.md), [HA `divoom` integration](https://github.com/home-assistant/core/tree/dev/homeassistant/components/divoom) | [awtrix3 repo](https://github.com/blueforcer/awtrix3), [awtrix3 docs](https://blueforcer.github.io/awtrix3/) |
+| Pairing | Official Divoom app ("Divoom" iOS/Android), device add → WiFi credentials. 2.4 GHz only (vendor FAQ). IP is surfaced in the app's device info page ⚠. | Stock firmware = app/cloud. After flashing Awtrix NG: setup hotspot (TC001/DIY) or the TC002 USB installer, then a web UI on the device IP, reachable as `awtrixng-<6 MAC chars>.local`. |
+| Transport | LAN: `POST http://<ip>/post`, `application/json`, no auth. Also cloud `https://app.divoom-gz.com`. | LAN: `POST http://<ip>/api/v1/<resource>`, `application/json`, optional HTTP basic auth. Also MQTT (`<prefix>/cmd/...`). |
+| Text endpoint | `{"Command":"Draw/SendHttpText", ...}` on `/post` | `POST /api/v1/notifications` with `{"text": "..."}`; dismiss with `DELETE /api/v1/notifications/active` |
+| Animation endpoint | ✅ `Draw/ResetHttpGifId` → `Draw/GetHttpGifId` → per-frame `Draw/SendHttpGif` (base64 raw RGB24, under the id the panel returned), **or** `Device/PlayTFGif` `FileType:2` with a LAN URL, which makes the panel download and loop a real GIF | No raw frames: `PUT /api/v1/apps/pushed/{name}` with an animated GIF icon (TC002 also accepts GIF/JPEG/PNG URLs) or `draw` commands; no arbitrary-size frame upload |
+| Auth | None on LAN. Cloud needs `DeviceId` + `DeviceToken`. | None by default; optional HTTP basic auth on the device. |
+| Canvas | 64×64 | TC002: built-in 52×16 ✅. TC001/DIY ESP32/ESP32-S3: 8 rows, 32–128 wide. |
+| Hard limits | ✅ ≤40 animation frames, ~200 ms between writes (single-threaded renderer); animation id must come from `Draw/GetHttpGifId`; `error_code` is returned even when a `PlayTFGif` download fails. | Strict validation (unknown key → `422`, wrong `Content-Type` → `415`), `text` ≤ 8192 bytes, notification queue 32, 50 pushed apps. |
+| Primary sources | [Divoom API doc](https://doc.divoom-gz.com/), [node-divoom-timebox-evo `docs/API.md`](https://github.com/RomRider/node-divoom-timebox-evo/blob/master/docs/API.md), [HA `divoom` integration](https://github.com/home-assistant/core/tree/dev/homeassistant/components/divoom) | [awtrix-ng repo](https://github.com/Blueforcer/awtrix-ng) (incl. `docs/api/openapi.yaml`), [awtrix-ng docs](https://blueforcer.github.io/awtrix-ng/) |
 
 ---
 
@@ -124,37 +124,57 @@ roughly one request per second per device to avoid dropped requests (see 2.6).
 
 ### 2.4 Animation
 
-Sequence (this is a stateful upload; order matters):
+Two paths exist and they behave very differently. Both were measured on the house Pixoo-64
+(firmware as of 2026-12); the client libraries disagree about the first one, which is why the
+second is the reliable route.
 
-1. `{"Command":"Draw/ResetHttpGifId"}` — reset buffer.
-2. `{"Command":"Draw/GetHttpGifId"}` → `{"error_code":0,"PicId":<n>}` — the id you must echo
-   on every upload packet.
-3. Repeatedly `POST` `Draw/SendHttpGif` with the base64 GIF split into chunks; `PicOffset` is
-   the byte offset of the chunk within the base64 string, monotonically increasing, until the
-   whole payload is sent.
+**Path A — uploaded frames (`Draw/SendHttpGif`).** ✅ verified on hardware
 
-`Draw/SendHttpGif` fields:
+1. `{"Command":"Draw/ResetHttpGifId"}` — clears the assembly buffer. ⚠ It does **not** reset the
+   animation-id counter: a `Draw/GetHttpGifId` immediately afterwards still returned the last
+   used id (26 in our run, where 1 was assumed).
+2. `{"Command":"Draw/GetHttpGifId"}` → `{"error_code":0,"PicId":<n>}` — the id every frame of
+   this upload must carry. An upload under a hardcoded or stale id is accepted
+   (`error_code: 0`) but leaves a single frozen frame on screen.
+3. One `POST` per frame: `PicOffset` = frame index, `PicNum` = total frames, `PicData` = base64
+   of that frame's raw RGB24 pixels (`64*64*3` bytes). The panel plays and loops the animation
+   once the last frame of its id has arrived.
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `PicNum` | int | Number of frames in the GIF. |
+| `PicNum` | int | Total frames in this animation. |
 | `PicWidth` | int | Canvas width; 64 for the Pixoo-64. |
-| `PicOffset` | int | Offset of this chunk inside the full base64 payload. |
-| `PicId` | int | Value returned by `Draw/GetHttpGifId`. |
-| `PicSpeed` | int | Frame delay in ms. |
-| `PicData` | string | Base64 chunk of the GIF file. |
+| `PicOffset` | int | Frame index, 0-based — **not** a byte offset. |
+| `PicID` | int | Id returned by `Draw/GetHttpGifId`. Note the casing split: `PicID` in the request, `PicId` in the reply. |
+| `PicSpeed` | int | Per-frame delay in ms. |
+| `PicData` | string | Base64 of one frame's raw RGB24 pixels — not of a GIF file. |
 
-**Chunk/payload limits are not documented by Divoom.** ⚠ Maintained clients use small chunks
-(on the order of 1 KB of base64 per request) and rely on `PicOffset` to reassemble; the total
-GIF must fit the device's RAM buffer, so keep GIFs small (64×64, few frames, indexed palette)
-and expect `error_code != 0` when you exceed it. Practical guidance for the Go service:
-re-encode server-side to 64×64, ≤ ~1 MB total, ≤ ~30 frames, then upload with 1 KB chunks and
-~100 ms spacing.
+Variants that do **not** work on this firmware (each was run and watched):
 
-**SD-card / cloud PicId path.** Yes, a second path exists: the cloud channel can carry
-`PicId`s of images uploaded through the app/cloud API (the `PicId` you see in the cloud
-device list is a server-side asset id, not the local buffer id). For a service that generates
-its own frames, the HTTP GIF upload path above is the one to use — it needs no account.
+- hardcoded `PicID` (e.g. `1`, as in `4ch1m/pixoo-rest`) → frozen frame;
+- `PicNum: 1` with an incrementing `PicID` per frame (the `SomethingWithComputers/pixoo` `push()`
+  pattern) → every frame becomes its own one-frame animation, so it plays through once as the
+  frames arrive and then stops.
+
+The vendor doc describes `PicData` as a base64 GIF split into chunks with `PicOffset` as a byte
+offset; that reading does not match observed behaviour, and the maintained clients send
+per-frame pixels. ⚠ Limits: keep to ≤40 frames (clients report crashes above ~40) and pace
+uploads (~200 ms), since the renderer is single-threaded.
+
+**Path B — `Device/PlayTFGif` with a URL.** ✅ verified on hardware
+
+`{"Command":"Device/PlayTFGif","FileType":2,"FileName":"http://<lan-host>/x.gif"}` makes the
+panel download and loop the GIF itself: no frame ceiling, no upload pacing, and a real GIF
+rather than pushed pixels. `FileType` is 0 for a file on the panel's SD card, 1 for a directory
+of files, 2 for a URL. The command answers `{"error_code":0}` *before* the download, so it
+reports success even for an unreachable URL — confirm delivery out of band (the fetch shows up
+in the file host's access log; ours appeared from the panel's IP within a second). The URL must
+be reachable from the panel, so a cluster-internal Service name will not do.
+
+**SD-card / cloud PicId path.** A second, unrelated id space exists: the cloud channel carries
+`PicId`s of images uploaded through the app/cloud API (the `PicId` in the cloud device list is a
+server-side asset id, not the local buffer id). For a service that generates its own frames, the
+two paths above are the ones to use — neither needs an account.
 
 ### 2.5 Cloud API (`https://app.divoom-gz.com`)
 
@@ -178,6 +198,10 @@ its own frames, the HTTP GIF upload path above is the one to use — it needs no
 - **Concurrency:** two writers (e.g. two replicas of your Go service, or a retry racing the
   original) corrupt the GIF assembly buffer, because `PicId`/`PicOffset` are device-global
   state. Use one owner per device — a singleton pod or a per-device mutex/lease.
+- **Animation id:** the upload id is device-global state the client must read, not invent
+  (`Draw/GetHttpGifId`). `Draw/ResetHttpGifId` does not reset it, and frames sent under a stale id
+  are acknowledged with `error_code: 0` yet leave a frozen frame — a silent failure, so use the
+  returned id rather than a local counter.
 - **HTTP keep-alive/timeouts:** the device's embedded server closes idle connections
   aggressively and does not always honour `Content-Length` keep-alive semantics. Use
   `Connection: close`, a short overall timeout (2–5 s), and retry once on connection reset ⚠.
@@ -211,9 +235,9 @@ type pixooGif struct {
     PicNum    int    `json:"PicNum"`
     PicWidth  int    `json:"PicWidth"`  // 64
     PicOffset int    `json:"PicOffset"`
-    PicID     int    `json:"PicId"`
+    PicID     int    `json:"PicID"`    // id from Draw/GetHttpGifId
     PicSpeed  int    `json:"PicSpeed"`
-    PicData   string `json:"PicData"`   // base64 chunk
+    PicData   string `json:"PicData"`   // base64 of one frame's raw RGB24 pixels
 }
 
 type pixooChannel struct {
@@ -252,10 +276,16 @@ curl -s -X POST http://192.168.1.50/post -H 'Content-Type: application/json' \
   -d '{"Command":"Draw/ResetHttpGifId"}'
 curl -s -X POST http://192.168.1.50/post -H 'Content-Type: application/json' \
   -d '{"Command":"Draw/GetHttpGifId"}'
-# => {"error_code":0,"PicId":7}
-# then, for each 1KB base64 chunk i of the 64x64 GIF:
+# => {"error_code":0,"PicId":7}   (note: ResetHttpGifId did NOT roll this back)
+# then, for each frame i, send that frame's raw RGB24 pixels, base64 encoded.
+# Every frame carries the id the panel just reported; PicOffset is the frame index.
 curl -s -X POST http://192.168.1.50/post -H 'Content-Type: application/json' \
-  -d '{"Command":"Draw/SendHttpGif","PicNum":8,"PicWidth":64,"PicOffset":0,"PicId":7,"PicSpeed":100,"PicData":"<base64-chunk>"}'
+  -d '{"Command":"Draw/SendHttpGif","PicNum":8,"PicWidth":64,"PicOffset":0,"PicID":7,"PicSpeed":100,"PicData":"<base64 of 64*64*3 raw rgb bytes>"}'
+
+# or let the panel fetch and loop a real GIF (no frame ceiling, but error_code is
+# returned before the download, so verify with the file host's access log)
+curl -s -X POST http://192.168.1.50/post -H 'Content-Type: application/json' \
+  -d '{"Command":"Device/PlayTFGif","FileType":2,"FileName":"http://192.168.1.13:8000/pixoo-test.gif"}'
 ```
 
 ---
@@ -264,177 +294,183 @@ curl -s -X POST http://192.168.1.50/post -H 'Content-Type: application/json' \
 
 ### 3.1 Hardware
 
-The TC002 belongs to Ulanzi's "Pixel Clock" family (TC001/TC002), the family that the Awtrix 3
-project targets: a **32×8** addressable LED matrix driven by an **ESP32** (ESP32-WROOM class
-on the TC001) with physical buttons for app switching
-(<https://github.com/blueforcer/awtrix3>, README "Supported hardware";
-<https://blueforcer.github.io/awtrix3/#/faq>). ⚠ Two things to confirm on your unit before
-committing to a firmware plan: (a) the exact panel geometry, (b) the ESP32 variant — some
-TC002 batches ship an ESP32-C3-class part, and the Awtrix 3 docs' device list is the authority
-on which build to flash. One-command check after connecting USB:
+The TC002 belongs to Ulanzi's "Pixel Clock" family (TC001/TC002). Awtrix NG — the successor to
+Awtrix 3, rewritten from scratch — lists its targets explicitly: **ESP32** (Ulanzi TC001, AWTRIX 2,
+DIY) with 8 rows and 32–128 columns, **ESP32-S3** DIY (8 rows, 32–128 wide), and the **TC002** with
+its built-in 52×16 display and speaker (<https://github.com/Blueforcer/awtrix-ng>, README "Which
+clock does what"). ⚠ The chip decides the build: ESP32 and ESP32-S3 have separate firmware, the
+TC002 has its own installer image, and TC001 batches ship an ESP32-WROOM-class part. Confirm with
+`esptool.py --port /dev/ttyUSB0 flash_id` before flashing.
 
-```bash
-esptool.py --port /dev/ttyUSB0 flash_id   # reports chip type / flash size
-```
-
-**Awtrix 3 compatibility.** Awtrix 3 is the community firmware for exactly this hardware class
-(ESP32 + 32×8 matrix + buttons); the project's docs describe the Ulanzi Pixel Clock as the
-reference device (<https://blueforcer.github.io/awtrix3/#/basics>). ⚠ If your TC002 has a
-variant MCU, use the Awtrix 3 release built for that chip — the docs list supported targets.
+**Awtrix NG is not Awtrix 3.** The firmware was rewritten and has **its own API**: endpoints,
+payload keys, timing units and MQTT topics all differ, and unknown keys are rejected instead of
+ignored. Integrations written for Awtrix 3 need an update
+(<https://blueforcer.github.io/awtrix-ng/guides/migrating-from-awtrix3/>). Everything below
+describes Awtrix NG.
 
 ### 3.2 Stock firmware
 
-Out of the box the TC002 is **app/cloud controlled**: you pair it with Ulanzi's mobile app,
-which pushes clock faces and (in some builds) small pixel art over the vendor cloud. There is
-no documented public local HTTP API in the stock firmware — the reason everyone flashes
-Awtrix 3 is precisely to get one (Ulanzi product/FAQ pages: <https://www.ulanzi.com/>; Awtrix 3
-docs' introduction states the firmware replaces the vendor firmware to provide a local
-API/MQTT: <https://blueforcer.github.io/awtrix3/#/basics>). ⚠ Some stock builds answer on
-`:80` with a small config page, but it is not a documented API surface.
+Out of the box the TC002 is **app/cloud controlled**: you pair it with Ulanzi's mobile app, which
+pushes clock faces and (in some builds) small pixel art over the vendor cloud. There is no
+documented public local HTTP API in the stock firmware — the reason to flash Awtrix NG is precisely
+to get one (Ulanzi product/FAQ pages: <https://www.ulanzi.com/>; Awtrix NG replaces the vendor
+firmware to provide a local API/MQTT: <https://blueforcer.github.io/awtrix-ng/>). ⚠ Some stock
+builds answer on `:80` with a small config page, but it is not a documented API surface.
 
-### 3.3 Flashing Awtrix 3, first boot, addressing
+### 3.3 Flashing Awtrix NG, first boot, addressing
 
-- **Firmware source/releases:** <https://github.com/blueforcer/awtrix3> (releases contain the
-  merged binaries; the docs' install page links the web flasher).
-- **Flashing:** the docs' preferred path is the browser-based flasher (Chrome/Edge, WebSerial)
-  pointed at the release binary (<https://blueforcer.github.io/awtrix3/#/flash> ⚠ the page is
-  `#/flash` or `#/installation`); the manual path is `esptool.py write_flash 0x0 <merged.bin>`
-  over USB. Back up nothing — the vendor firmware is not needed afterwards.
-- **First boot:** the device raises its own **access-point captive portal**; you join that AP
-  and enter your WiFi credentials, after which it reboots onto your LAN
-  (<https://blueforcer.github.io/awtrix3/#/basics>). ⚠ The AP SSID is derived from the device
-  id (`awtrix_xxxxxx`) and the portal is served at the device's AP address.
-- **Finding / pinning the IP:** after join, the device shows its IP on the matrix during boot
-  and exposes it in the web UI; the settings UI lets you set a static IP / MQTT broker
-  (<https://blueforcer.github.io/awtrix3/#/settings>). For a cluster service, prefer a DHCP
-  reservation over static config so you can re-flash without losing the address.
-- **Current version:** check <https://github.com/blueforcer/awtrix3/releases> — do not hardcode
-  a version; the API below is stable across 0.9x/1.x but new payload keys appear per release.
+- **Firmware source/releases:** <https://github.com/Blueforcer/awtrix-ng> (PolyForm Noncommercial
+  licence). Release notes: <https://blueforcer.github.io/awtrix-ng/releases/>.
+- **Flashing:** TC001 and DIY ESP32/ESP32-S3 clocks from the browser flasher (Chrome/Edge,
+  WebSerial) at <https://blueforcer.github.io/awtrix-ng/getting-started/flashing/>; the TC002 with
+  the USB installer for Windows, macOS and Linux at
+  <https://blueforcer.github.io/awtrix-ng/tc002/getting-started/tc002/#get-the-installer>. Later
+  updates come through the web UI, and the Ulanzi firmware can be restored.
+- **First boot:** a TC001/DIY clock raises a setup hotspot you join to enter WiFi credentials
+  (<https://blueforcer.github.io/awtrix-ng/getting-started/first-boot/>); the TC002 installer takes
+  the credentials during setup.
+- **Addressing:** the clock shows its address after start; its name is `awtrixng-` plus the last six
+  MAC characters, so `http://awtrixng-a1b2c3.local` reaches the web UI (README "Get started"). For a
+  cluster service, pin a **DHCP reservation** rather than a static IP, and note that mDNS from a pod
+  is unreliable — use the IP.
+- **Version:** do not hardcode one. The API is versioned under `/api/v1` and the exact schema ships
+  in the repository as <https://github.com/Blueforcer/awtrix-ng/blob/main/docs/api/openapi.yaml>;
+  the human-readable field tables are in
+  <https://blueforcer.github.io/awtrix-ng/reference/payload/>.
 
-### 3.4 Awtrix 3 HTTP API
+### 3.4 Awtrix NG HTTP API
 
-Base: `http://<device-ip>/api/…`, JSON POST, no auth by default
-(<https://blueforcer.github.io/awtrix3/#/api>).
+Base: `http://<device-ip>/api/v1/…`, JSON bodies. HTTP basic auth is optional and configured on the
+device (the OpenAPI document declares `basicAuth` as the security scheme); the default build accepts
+unauthenticated LAN requests.
 
 | Endpoint | Purpose |
 | --- | --- |
-| `POST /api/notify` | Push a notification (text/icon/sound) — the text path. |
-| `POST /api/custom` | Create/update a persistent "custom app" (the animation path). |
-| `GET /api/stats` | Device stats (uptime, version, heap, current app). |
-| `POST /api/settings` | Patch device settings (brightness, matrix config, MQTT). |
-| `POST /api/reboot` | Reboot. |
-| `POST /api/sound` | Play an RTTTL melody. |
-| `POST /api/switch` ⚠ | Switch to a named app. |
-| `POST /api/power`, `/api/moodlight`, `/api/indicator`, `/api/effects` ⚠ | Display power, ambient light, indicator LEDs, effects. |
+| `POST /api/v1/notifications` | Show a notification — the text path. |
+| `DELETE /api/v1/notifications/active` | Dismiss the notification on screen. |
+| `DELETE /api/v1/notifications/{name}` | Dismiss a named notification wherever it is queued. |
+| `PUT /api/v1/apps/pushed/{name}` | Create/update a pushed app that joins the rotation. |
+| `DELETE /api/v1/apps/{name}` | Remove an app (any kind). |
+| `PUT /api/v1/apps/active` · `POST /api/v1/apps/next` / `previous` | Switch or step apps. |
+| `GET /api/v1/device` | Device state and statistics (reachability probe). |
+| `GET /api/v1/version` | Firmware version. |
+| `PATCH /api/v1/settings` | Update a subset of settings (brightness 0-255, uppercase, scroll defaults, …). |
+| `PATCH /api/v1/display` | Display power and the global weather overlay. |
+| `GET /api/v1/capabilities` | Effect, overlay, font, transition and hardware lists. |
+| `POST /api/v1/audio/play` · `/api/v1/audio/stop` | Play or stop a melody, MP3 or radio station. |
+| `POST /api/v1/device/reboot` | Reboot. |
 
-`/api/notify` payload (same JSON accepted over MQTT):
+Notification payload (`POST /api/v1/notifications`, the same object over MQTT) — full field tables
+at <https://blueforcer.github.io/awtrix-ng/reference/payload/>:
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `text` | string | Message body. Rendered on 32×8; longer text scrolls. ⚠ The docs cap the string length — keep messages under ~100 characters and chunk longer content. |
-| `textCase` | int | Case transform (0 = as-is, 1 = upper, 2 = lower per docs) ⚠. |
-| `color` | [3]int | RGB `[r,g,b]`, 0–255. |
-| `duration` | int | Seconds to display. |
-| `repeat` | int | Repetitions (-1 = until dismissed/forever) ⚠. |
-| `icon` | string | Icon name/id from the device's icon set (8×8 GIF). |
-| `stack` | bool | Queue behind the current notification instead of replacing it. |
-| `wakeup` | bool | Dismiss on button press (wakeup notification). |
-| `sound` / `rtttl` | string | RTTTL melody played with the notification ⚠ (field name varies by release). |
-| `pushIcon` | int | Icon animation mode (0 static, 1 push, 2 …) ⚠. |
-| `progress` | int | Progress bar -1..100 ⚠. |
-| `noScroll` | bool | Disable scrolling (truncate instead) ⚠. |
-| `center` | bool | Center the text ⚠. |
+| `text` | string or array | Message body, or `[{"text":…,"color":…}]` pieces. UTF-8, up to 8192 bytes; wider than the panel scrolls. |
+| `textColor` | `"#RRGGBB"` / `[r,g,b]` / `"palette"` | Text colour. `textColor` replaced Awtrix 3's `color`. |
+| `textCase` | `inherit` · `upper` · `asTyped` | Case transform; `inherit` follows the global `uppercase` setting. |
+| `scroll` | object or string | Text motion: `mode` (`static`/`wrap`/`loop`/`bounce`), `direction`, `entry`, `whenFits`, `speed` (percent of the base rate, 0-200), `gap`, `holdMs`. Replaced `noScroll`/`scrollSpeed`. |
+| `durationMs` | int (ms) | How long it is shown. Awtrix 3's `duration` was in seconds. |
+| `lifetimeMs` · `lifetimeExpiry` | int (ms) · `remove`/`mark` | Expiry behaviour; `lifetimeMode` numbers became words. |
+| `repeat` | int | Scroll runs; `0` is off (stays for `durationMs`), not `-1`. |
+| `icon` · `iconMode` | string · `fixed`/`pushOnce`/`push` | Icon ID (≤64 chars), a `data:image/gif;base64,…` / `data:image/jpeg;base64,…` URL, or on a TC002 an http(s) image URL. `iconMode` replaced `pushIcon`. |
+| `stack` | bool | **Default `true`**: queue behind the current notification. `false` replaces it. |
+| `hold` | bool | Stay until dismissed; ignores `durationMs`. |
+| `wakeup` | bool | Show even while the display is switched off. |
+| `sound` | string / object | Melody name, `{"rtttl":…}`, `{"file":…}` or a list; `loop: true` repeats while shown. |
+| `draw` · `effect` · `overlay` · `palette` · `barChart` · `lineChart` · `progress` | - | Visual extras; effect and overlay names must exist in `GET /api/v1/capabilities`. |
 
-`/api/custom` payload: `{"name":"<app>", ...}` plus display directives — `text`, `color`,
-`icon`, `duration`, `lifetime`, `repeat`, `rainbow`, `background`, `bar`, `line`, `progress`,
-`graph`, `draw` (pixel-level commands). Custom apps persist and re-render continuously, which
-is how you get anything animation-like out of the 32×8 panel
-(<https://blueforcer.github.io/awtrix3/#/api>, "Custom apps" section).
+`PUT /api/v1/apps/pushed/{name}` takes the same visual keys (name pattern
+`[A-Za-z0-9_-]{1,32}`); an array payload creates indexed apps `{name}0..n`. Pushed apps are **not
+persisted** across a reboot — content that must survive belongs in a script
+(`PUT /api/v1/apps/script/{name}`).
 
-**Icon set:** 8×8 GIFs live in the device's icon folder and are pushed/served by the firmware;
-the docs publish a downloadable icon pack and the naming convention to use in `icon`
-(<https://blueforcer.github.io/awtrix3/#/icons>). You can also upload your own 8×8 GIF to that
-folder via the web UI — that is the sanctioned "custom animation" route for per-frame art.
+**Icons:** icon IDs come from the device's icon set (an 8×8 GIF folder on 32×8 clocks, larger on a
+TC002), and can also be inlined as a data URL. The community gallery at <https://awtrix.de/icons>
+has the packs.
 
-**MQTT topic scheme:** the device id is `awtrix_<6 hex>`; commands go to
-`awtrix_<id>/cmd/<endpoint>` (e.g. `awtrix_4a3f2c/cmd/notify`, `/cmd/custom`, `/cmd/settings`,
-`/cmd/reboot`, `/cmd/sound`, `/cmd/power`, `/cmd/switch`) with the same JSON as the HTTP body,
-and the device publishes state/stats on `awtrix_<id>/stats`, `/sensor`, `/button`, `/state`,
-plus Home-Assistant discovery topics
-(<https://blueforcer.github.io/awtrix3/#/mqtt> ⚠ exact topic list per release).
+**MQTT:** Awtrix NG listens on `<prefix>/cmd/…`, where `<prefix>` is the configured `mqttPrefix`
+(default: the device's twelve-character MAC). Commands mirror the HTTP routes — `cmd/notify`,
+`cmd/apps/pushed/<name>`, `cmd/apps/next`, `cmd/apps/switch`, `cmd/settings` — with the same JSON,
+and an empty payload deletes a pushed app. Each command is answered on `<topic>/result`, and the
+device publishes retained state under `<prefix>/state/…`. MQTT is off until enabled
+(`PUT /api/v1/system {"mqttEnabled":true,"mqttHost":…,"mqttPrefix":…}` plus a reboot)
+(<https://blueforcer.github.io/awtrix-ng/guides/mqtt/>).
 
 ### 3.5 Gotchas
 
-- **Basic auth:** optional. The settings page lets you set a username/password for the web UI
-  and API; if set, every request needs `Authorization: Basic …` ⚠.
-- **CORS:** the API is intended for browsers too and the firmware replies permissively, but do
-  not depend on it from Go (irrelevant server-side) ⚠.
-- **No persistent connection needed** — plain request/response; MQTT is optional and only
-  worth it if you want the device to push state back.
-- **Rate:** notifications replace each other; flooding `/api/notify` makes earlier messages
-  invisible. Throttle to at most one notification per `duration` window, or use `stack` +
-  `duration` deliberately ⚠.
-- **Text length:** long strings scroll for a long time; truncate/chunk in the service rather
-  than on the device.
+- **Strict validation.** Awtrix NG rejects the whole payload with `422 validationFailed` and names
+  the offending key in `field`; nothing is stored. This is deliberate — migrate by reading the error.
+- **Content-Type is mandatory.** A `PUT`/`PATCH`/`POST` with a non-JSON `Content-Type` fails with
+  `415` before the body is read; `curl -d` alone sends a form header.
+- **An empty body is not a delete.** `PUT /api/v1/apps/pushed/x` with `{}` is a validation error;
+  removal is `DELETE /api/v1/apps/x`.
+- **Brightness and colour are sticky.** A settings patch that omits them keeps the previous values.
+- **Notification queue.** 32 notifications may be queued; one more is refused with `507`. A `hold`
+  notification stops the queue behind it.
+- **Rate.** Notifications replace or queue rather than interleave; a flood makes earlier messages
+  invisible. Throttle to at most one notification per `durationMs` window.
+- **No raw-pixel API.** The clock renders text, icons, charts and a `draw` command list; there is no
+  "send a 52×16 RGB frame" call. Animation means an animated GIF icon (TC002 can also fetch a
+  GIF/JPEG/PNG from a URL) or `draw` commands the firmware re-renders.
+- **Text length.** Long strings scroll for a long time; truncate/chunk in the service rather than on
+  the device. The API caps `text` at 8192 bytes.
+- **No TLS on the device hop** and no certificate management: keep it LAN-only.
 
 ### 3.6 Go-relevant shapes + copy-pasteable curl
 
 ```go
-type awtrixNotify struct {
-    Text     string `json:"text"`
-    TextCase int    `json:"textCase,omitempty"`
-    Color    [3]int `json:"color,omitempty"`
-    Duration int    `json:"duration,omitempty"` // seconds
-    Repeat   int    `json:"repeat,omitempty"`
-    Icon     string `json:"icon,omitempty"`
-    Stack    bool   `json:"stack,omitempty"`
-    Wakeup   bool   `json:"wakeup,omitempty"`
-    Sound    string `json:"sound,omitempty"`
-    PushIcon int    `json:"pushIcon,omitempty"`
-    Progress int    `json:"progress,omitempty"`
-    NoScroll bool   `json:"noScroll,omitempty"`
-    Center   bool   `json:"center,omitempty"`
-}
-
-// Custom apps persist on the device and re-render; use this for animation-like output.
-type awtrixCustom struct {
-    Name       string     `json:"name"`
+// POST /api/v1/notifications and PUT /api/v1/apps/pushed/{name} share these keys.
+type awtrixPayload struct {
     Text       string     `json:"text,omitempty"`
-    Color      [3]int     `json:"color,omitempty"`
-    Icon       string     `json:"icon,omitempty"`
-    Duration   int        `json:"duration,omitempty"`
-    Lifetime   int        `json:"lifetime,omitempty"`
+    TextColor  []int      `json:"textColor,omitempty"` // or "#RRGGBB", or "palette"
+    TextCase   string     `json:"textCase,omitempty"`  // inherit|upper|asTyped
+    DurationMs int        `json:"durationMs,omitempty"` // milliseconds
+    LifetimeMs int        `json:"lifetimeMs,omitempty"`
     Repeat     int        `json:"repeat,omitempty"`
-    Rainbow    bool       `json:"rainbow,omitempty"`
-    Background [3]int     `json:"background,omitempty"`
-    Bar        [2]int     `json:"bar,omitempty"`
-    Line       [2]int     `json:"line,omitempty"`
-    Progress   int        `json:"progress,omitempty"`
-    Graph      []int      `json:"graph,omitempty"`
-    Draw       [][]int    `json:"draw,omitempty"`
+    Icon       string     `json:"icon,omitempty"`
+    IconMode   string     `json:"iconMode,omitempty"` // fixed|pushOnce|push
+    Stack      *bool      `json:"stack,omitempty"`    // device default is true
+    Hold       bool       `json:"hold,omitempty"`
+    Wakeup     bool       `json:"wakeup,omitempty"`
+    Scroll     *awtrixScroll `json:"scroll,omitempty"`
+    Draw       [][]any    `json:"draw,omitempty"`
 }
 
-type awtrixStats struct {
-    Uptime  int64  `json:"uptime"`
+type awtrixScroll struct {
+    Mode      string `json:"mode,omitempty"`      // static|wrap|loop|bounce
+    Direction string `json:"direction,omitempty"` // left|right
+    Speed     int    `json:"speed,omitempty"`     // percent of the base rate
+    Gap       int    `json:"gap,omitempty"`
+    HoldMs    int    `json:"holdMs,omitempty"`
+}
+
+// GET /api/v1/device returns a large state document; decode into map[string]any
+// unless you need specific fields (the schema is in docs/api/openapi.yaml).
+type awtrixVersion struct {
     Version string `json:"version"`
-    // remaining keys are firmware-specific; decode into map[string]any if you need them
 }
 ```
 
 ```bash
-# text
-curl -s -X POST http://192.168.1.60/api/notify -H 'Content-Type: application/json' \
-  -d '{"text":"build 1234 ok","color":[0,255,0],"duration":10,"icon":"check","stack":false}'
+# notification (text path)
+curl -s -X POST http://192.168.1.60/api/v1/notifications \
+  -H 'Content-Type: application/json' \
+  -d '{"text":"build 1234 ok","textColor":"#00FF00","durationMs":10000,"icon":"check","stack":false}'
 
-# persistent custom app (animation-ish)
-curl -s -X POST http://192.168.1.60/api/custom -H 'Content-Type: application/json' \
-  -d '{"name":"buildstatus","text":"OK","color":[0,255,0],"lifetime":0,"repeat":0}'
+# pushed app (joins the rotation; DELETE to remove)
+curl -s -X PUT http://192.168.1.60/api/v1/apps/pushed/buildstatus \
+  -H 'Content-Type: application/json' \
+  -d '{"text":"OK","textColor":"#00FF00"}'
+curl -s -X DELETE http://192.168.1.60/api/v1/apps/buildstatus
 
-# stats / settings / reboot / sound
-curl -s http://192.168.1.60/api/stats
-curl -s -X POST http://192.168.1.60/api/settings -H 'Content-Type: application/json' -d '{"brightness":80}'
-curl -s -X POST http://192.168.1.60/api/reboot
-curl -s -X POST http://192.168.1.60/api/sound -H 'Content-Type: application/json' -d '{"rtttl":"beep:d=4,o=5,b=100:c"}'
+# dismiss the notification on screen
+curl -s -X DELETE http://192.168.1.60/api/v1/notifications/active
+
+# device state / brightness / reboot
+curl -s http://192.168.1.60/api/v1/device
+curl -s -X PATCH http://192.168.1.60/api/v1/settings \
+  -H 'Content-Type: application/json' -d '{"brightness":204}'
+curl -s -X POST http://192.168.1.60/api/v1/device/reboot
 ```
 
 ---
@@ -451,14 +487,15 @@ curl -s -X POST http://192.168.1.60/api/sound -H 'Content-Type: application/json
 5. **Pixoo rate limit** — "≈1 req/s" is empirical (client libraries' throttles), not documented.
 6. **Whether the Divoom app displays the device IP** and under which menu label — app-version
    dependent.
-7. **Ulanzi TC002 exact MCU / panel** — confirm with `esptool.py flash_id` and the Awtrix 3
-   supported-device list before choosing a build; TC002 batch variation is possible.
-8. **Awtrix 3 endpoint list beyond notify/custom/stats/settings/reboot/sound** (`switch`,
-   `power`, `moodlight`, `indicator`, `effects`) — present in firmware, exact paths per release
-   unverified here.
-9. **Awtrix 3 notify field names for sound** (`sound` vs `rtttl`) and the `text` length cap —
-   read the current `#/api` page before wiring them.
-10. **Awtrix 3 basic-auth and MQTT topic inventory** — settings-dependent; confirm on your unit.
+7. **Ulanzi TC002 exact MCU / panel** — confirm with `esptool.py flash_id`; Awtrix NG ships separate
+   ESP32, ESP32-S3 and TC002 builds, so the chip decides which one to install.
+8. **Awtrix NG endpoint inventory beyond the ones used here** — the OpenAPI document in the repo is
+   the authority (scripts, files, secrets, OAuth, gamepad, voice, radio); this document only covers
+   the text/app/settings surface the service needs.
+9. **Awtrix NG `sound` variants per hardware** — melody vs MP3 file vs RTTTL vs radio depends on the
+   clock; an unknown or unsupported sound shows the notification without sound rather than failing.
+10. **Awtrix NG basic-auth and MQTT inventory** — settings-dependent; confirm on your unit, and note
+    the MQTT prefix defaults to the device MAC.
 11. **Stock TC002 local API** — assumed absent; only vendor-app control documented.
 12. **k3s networking** — neither device supports HTTPS or mDNS from the pod's perspective; the
     service must reach them by IP over a routed IoT VLAN. The Divoom cloud discovery endpoint
@@ -475,8 +512,8 @@ curl -s -X POST http://192.168.1.60/api/sound -H 'Content-Type: application/json
 // One driver per device, one goroutine per device (no concurrent writers).
 type Display interface {
     Name() string
-    Text(ctx context.Context, msg string) error   // Pixoo: Draw/SendHttpText; Awtrix: /api/notify
-    Anim(ctx context.Context, frames [][]byte) error // Pixoo: chunked SendHttpGif; Awtrix: /api/custom or icon upload
+    Text(ctx context.Context, msg string) error   // Pixoo: Draw/SendHttpText; Awtrix NG: POST /api/v1/notifications
+    Anim(ctx context.Context, frames [][]byte) error // Pixoo: chunked SendHttpGif; Awtrix NG: pushed app with a GIF icon or draw commands
 }
 ```
 
@@ -489,11 +526,13 @@ Concrete decisions this research supports:
   ~100 ms spacing. Discover via `Channel/GetIndex` probe over a :80 sweep (not mDNS), with
   `app.divoom-gz.com/Device/ReturnSameLANDevice` as a fallback only if the pod's egress public
   IP matches the pairing network.
-- **Ulanzi TC002:** flash Awtrix 3 first (web flasher or `esptool.py`), join via the captive
-  portal, pin a DHCP reservation, then `POST /api/notify` for text and `/api/custom` for
-  persistent/animated content. Text is short-form by nature (32×8) — chunk long messages. If
-  you need push state or lower latency, add MQTT `awtrix_<id>/cmd/notify`; otherwise plain
-  HTTP is sufficient and stateless.
+- **Ulanzi TC002:** flash **Awtrix NG** first — the TC002 USB installer, or the browser flasher for a
+  TC001/DIY ESP32 — then pin a DHCP reservation and talk to `POST /api/v1/notifications` for text,
+  `DELETE /api/v1/notifications/active` to dismiss, and `PUT /api/v1/apps/pushed/<name>` for
+  persistent/rotating content. Do not reuse Awtrix 3 payloads: keys, units (`durationMs` not
+  `duration`) and endpoints all changed, and unknown keys are rejected with `422`. If you need push
+  state or lower latency, add MQTT `<prefix>/cmd/notify`; otherwise plain HTTP is sufficient and
+  stateless.
 - **Both:** put each device on a routable 2.4 GHz IoT VLAN, deploy the service as a single
   replica (or a per-device lease) so only one writer touches each device, and log raw response
   bodies — Divoom returns `error_code` and Awtrix returns plain JSON without a documented error

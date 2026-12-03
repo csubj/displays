@@ -1,0 +1,8 @@
+# Lint config for the frame generator.
+#
+# Only syntax errors and pyflakes: the tool is stdlib-only and is run from its
+# own directory (`python3 tools/pixelframes/pixelframes.py`), so import-order and
+# style rules would fight the `sys.path` bootstrapping in weather_set.py.
+
+[lint]
+select = ["E9", "F"]

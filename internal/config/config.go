@@ -25,6 +25,21 @@ type File struct {
 	APIToken string `json:"api_token"`
 	// Listen is the HTTP listen address. Default ":8080".
 	Listen string `json:"listen"`
+	// WeatherIdle, when set, keeps a weather-matched ferry loop on one panel
+	// while nothing else is using it.
+	WeatherIdle *WeatherIdle `json:"weather_idle"`
+}
+
+// WeatherIdle configures the weather idle loop (see internal/idle).
+type WeatherIdle struct {
+	// Device names the panel; it must support frame uploads (pixoo).
+	Device    string  `json:"device"`
+	Latitude  float64 `json:"latitude"`
+	Longitude float64 `json:"longitude"`
+	// IntervalMinutes between weather checks. Default 15.
+	IntervalMinutes int `json:"interval_minutes"`
+	// HoldMinutes the loop stays off the panel after another write. Default 5.
+	HoldMinutes int `json:"hold_minutes"`
 }
 
 // Load reads and validates a config file. DISPLAYS_API_TOKEN overrides the
@@ -61,6 +76,20 @@ func Load(path string) (*File, error) {
 		}
 		seen[n.Name] = true
 		f.Devices[i] = n
+	}
+	if wi := f.WeatherIdle; wi != nil {
+		if !seen[wi.Device] {
+			return nil, fmt.Errorf("config: weather_idle.device %q is not a configured device", wi.Device)
+		}
+		if wi.Latitude == 0 && wi.Longitude == 0 {
+			return nil, errors.New("config: weather_idle needs latitude and longitude")
+		}
+		if wi.IntervalMinutes <= 0 {
+			wi.IntervalMinutes = 15
+		}
+		if wi.HoldMinutes <= 0 {
+			wi.HoldMinutes = 5
+		}
 	}
 	return &f, nil
 }

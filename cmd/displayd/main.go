@@ -1,7 +1,7 @@
 // Command displayd is the HTTP control plane for the house pixel panels.
 //
 // It owns the LAN connection to each panel (a Divoom Pixoo-64 and an Ulanzi
-// TC002 running Awtrix 3) and exposes a small JSON API that other services
+// TC002 running Awtrix NG) and exposes a small JSON API that other services
 // call to put text on them. Animations are supported for panels that accept
 // uploaded frames.
 package main
@@ -18,9 +18,14 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/csubj/displays/assets"
+	"github.com/csubj/displays/internal/animset"
 	"github.com/csubj/displays/internal/config"
+	"github.com/csubj/displays/internal/device"
 	"github.com/csubj/displays/internal/httpapi"
+	"github.com/csubj/displays/internal/idle"
 	"github.com/csubj/displays/internal/registry"
+	"github.com/csubj/displays/internal/weather"
 )
 
 func main() {
@@ -52,9 +57,32 @@ func run() error {
 		listen = *addr
 	}
 
+	api := httpapi.New(devices, cfg.APIToken, log)
+	var idleLoop *idle.Loop
+	if wi := cfg.WeatherIdle; wi != nil {
+		framer, ok := devices[wi.Device].(device.Framer)
+		if !ok {
+			return fmt.Errorf("weather_idle: device %q does not accept frame uploads", wi.Device)
+		}
+		set, err := animset.Load(assets.Animations, assets.SeattleFerry)
+		if err != nil {
+			return err
+		}
+		idleLoop = &idle.Loop{
+			Device:   wi.Device,
+			Framer:   framer,
+			Set:      set,
+			Weather:  weather.New(wi.Latitude, wi.Longitude),
+			Interval: time.Duration(wi.IntervalMinutes) * time.Minute,
+			Hold:     time.Duration(wi.HoldMinutes) * time.Minute,
+			Log:      log,
+		}
+		api.OnWrite = idleLoop.NoteWrite
+	}
+
 	srv := &http.Server{
 		Addr:              listen,
-		Handler:           httpapi.New(devices, cfg.APIToken, log).Handler(),
+		Handler:           api.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		// A 64x64 animation upload of a few hundred frames can take a while on
@@ -71,6 +99,11 @@ func run() error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	if idleLoop != nil {
+		log.Info("weather idle loop enabled", "device", idleLoop.Device, "interval", idleLoop.Interval)
+		go idleLoop.Run(ctx)
+	}
 
 	errCh := make(chan error, 1)
 	go func() {

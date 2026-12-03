@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/csubj/displays/internal/device"
@@ -25,6 +26,17 @@ type Server struct {
 	devices map[string]device.Device
 	token   string
 	log     *slog.Logger
+
+	// OnWrite, when set, is called with the device name after every
+	// successful write (text, clear, frames, gif). The idle loop uses it to
+	// stay off a panel that something else is using.
+	OnWrite func(device string)
+}
+
+func (s *Server) noteWrite(name string) {
+	if s.OnWrite != nil {
+		s.OnWrite(name)
+	}
 }
 
 // New builds the API handler. token may be empty to disable auth.
@@ -45,6 +57,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/devices/{name}/clear", s.handleClear)
 	mux.HandleFunc("POST /v1/devices/{name}/brightness", s.handleBrightness)
 	mux.HandleFunc("POST /v1/devices/{name}/frames", s.handleFrames)
+	mux.HandleFunc("POST /v1/devices/{name}/gif", s.handleGIF)
 	return s.withAuth(s.withLogging(mux))
 }
 
@@ -196,6 +209,7 @@ func (s *Server) handleText(w http.ResponseWriter, r *http.Request) {
 		s.writeDeviceError(w, d.Name(), err)
 		return
 	}
+	s.noteWrite(d.Name())
 	writeJSON(w, http.StatusOK, map[string]any{"device": d.Name(), "status": "displayed"})
 }
 
@@ -208,6 +222,7 @@ func (s *Server) handleClear(w http.ResponseWriter, r *http.Request) {
 		s.writeDeviceError(w, d.Name(), err)
 		return
 	}
+	s.noteWrite(d.Name())
 	writeJSON(w, http.StatusOK, map[string]any{"device": d.Name(), "status": "cleared"})
 }
 
@@ -261,10 +276,13 @@ func (s *Server) handleFrames(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "frames must not be empty")
 		return
 	}
-	if len(req.Frames) > 256 {
-		writeError(w, http.StatusBadRequest, "at most 256 frames per request")
+	width, height := framer.Size()
+	maxFrames := framer.MaxFrames()
+	if len(req.Frames) > maxFrames {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("at most %d frames per request for this panel", maxFrames))
 		return
 	}
+	frameBytes := width * height * 3
 
 	frames := make([]device.Frame, 0, len(req.Frames))
 	for i, b64 := range req.Frames {
@@ -273,13 +291,59 @@ func (s *Server) handleFrames(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, fmt.Sprintf("frame %d is not valid base64: %v", i, err))
 			return
 		}
-		frames = append(frames, device.Frame{Pixels: raw})
+		if len(raw) != frameBytes {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf(
+				"frame %d has %d bytes, want %d (raw RGB24 for a %dx%d panel)",
+				i, len(raw), frameBytes, width, height))
+			return
+		}
+		frames = append(frames, device.Frame{Width: width, Height: height, Pixels: raw})
 	}
 	if err := framer.SendFrames(r.Context(), frames, req.FrameDelayMS); err != nil {
 		s.writeDeviceError(w, d.Name(), err)
 		return
 	}
+	s.noteWrite(d.Name())
 	writeJSON(w, http.StatusOK, map[string]any{"device": d.Name(), "frames": len(frames)})
+}
+
+type gifRequest struct {
+	// URL is where the panel fetches the GIF. It must be absolute and on a host
+	// the panel can reach: the panel does the download, not this service.
+	URL string `json:"url"`
+}
+
+// handleGIF plays an animation by reference. The panel downloads and loops the
+// file itself, so there is no frame ceiling and no upload latency — but the
+// acknowledgement arrives before the download, so a 200 here does not prove
+// the GIF is on screen. Serve the file from a host whose access log you can
+// read if you need that proof.
+func (s *Server) handleGIF(w http.ResponseWriter, r *http.Request) {
+	d, ok := s.lookup(w, r)
+	if !ok {
+		return
+	}
+	player, ok := d.(device.GIFPlayer)
+	if !ok {
+		writeError(w, http.StatusNotImplemented, fmt.Sprintf("device %q cannot play a GIF by URL", d.Name()))
+		return
+	}
+	var req gifRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	raw := strings.TrimSpace(req.URL)
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		writeError(w, http.StatusBadRequest, "url is required and must be an absolute http(s) URL the panel can reach")
+		return
+	}
+	if err := player.PlayGIF(r.Context(), device.GIF{URL: raw}); err != nil {
+		s.writeDeviceError(w, d.Name(), err)
+		return
+	}
+	s.noteWrite(d.Name())
+	writeJSON(w, http.StatusOK, map[string]any{"device": d.Name(), "status": "playing", "url": raw})
 }
 
 // --- helpers ---

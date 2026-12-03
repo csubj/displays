@@ -1,85 +1,78 @@
 # displays
 
-Control plane for the house's pixel panels: a **Divoom Pixoo-64** and an
-**Ulanzi TC002**. It runs in the k3s cluster defined in
-[`hcf-infra`](../hcf-infra) and exposes a small JSON API that other services
-call to put text on a panel. Animation upload is supported for panels that
-accept pixel frames.
+[![CI](https://github.com/csubj/displays/actions/workflows/ci.yml/badge.svg)](https://github.com/csubj/displays/actions/workflows/ci.yml)
+[![Release](https://github.com/csubj/displays/actions/workflows/release.yml/badge.svg)](https://github.com/csubj/displays/actions/workflows/release.yml)
+[![Latest release](https://img.shields.io/github/v/release/csubj/displays?sort=semver)](https://github.com/csubj/displays/releases/latest)
+[![Go](https://img.shields.io/badge/go-1.24%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/)
+[![Go Reference](https://pkg.go.dev/badge/github.com/csubj/displays.svg)](https://pkg.go.dev/github.com/csubj/displays)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![Container image](https://img.shields.io/badge/ghcr.io-displays-2496ED?logo=docker&logoColor=white)](https://github.com/csubj/displays/pkgs/container/displays)
+[![Helm chart](https://img.shields.io/badge/helm-charts%2Fdisplays-0F1689?logo=helm&logoColor=white)](https://github.com/csubj/displays/pkgs/container/charts%2Fdisplays)
 
-The panels themselves are dumb LAN devices. Everything smart — which message
-to show, when, in response to which event — belongs to the callers (a
-scheduler, Home Assistant automations, a webhook from the doorbell), not here.
-This service is the single writer that owns the (fragile) connection to each
-panel.
+`displayd` is a small HTTP control plane for LAN pixel panels. It takes a set
+of dumb, vendor-specific devices and puts one addressable API in front of them:
+callers name a panel, and the service selects the right driver, payload and
+write pacing for the hardware behind that name.
+
+It drives **Divoom Pixoo** panels (vendor local HTTP API, custom channel) and
+**Ulanzi TC001/TC002** panels running **Awtrix NG** custom firmware. Both
+answer plain HTTP on the LAN with no auth and no cloud dependency, both have
+their own payload quirks, and both drop bursts without reporting an error — the
+kind of fragile thing a single-writer service should own on the caller's behalf.
+
+The panels themselves are dumb. Everything smart — which message to show, when,
+in response to which event — belongs to the callers (a scheduler, Home
+Assistant automations, a webhook from the doorbell), not here. This service is
+the single writer that owns the connection to each panel.
+
+## Features and capabilities
+
+| Capability | What it provides |
+| ---------- | ---------------- |
+| Multi-panel registry | Panels are named devices in `config.json`; each name maps to a driver, so one binary serves mixed hardware and callers never see vendor specifics. |
+| Text | Static or scrolling text with color, font, speed, alignment, duration, repeat, icon, wakeup and stack options, translated per driver. |
+| Clear and brightness | Dismiss the current message or blank the panel; set backlight 0-100. |
+| Animation upload | Raw RGB24 frames base64-encoded, paced, keyed by the id the panel hands out, with the panel's frame ceiling enforced before sending. |
+| GIF by URL | Hand the panel a URL it downloads and loops itself — a real animation without the frame ceiling or upload pacing. |
+| Probes | Read-only per-panel health checks (`?probe=1`) that prove the address still points at the expected device kind. |
+| Weather idle loop | Optional background loop that reads Open-Meteo (no API key), maps the reading to a bundled animation and repaints the panel, backing off after any API write. |
+| Animation asset set | Embedded manifest plus GIFs; a Go package turns a forecast reading into the loop to show, and never hard-codes file names. |
+| Frame generator | Dependency-free Python tool that renders scenes, looping GIFs and the exact JSON body the frames endpoint accepts. |
+| Auth | Optional bearer token on every `/v1` route; `/healthz` stays open for probes. |
+| Deployment | Helm chart that renders ConfigMap, Deployment, Service, optional Ingress and a NetworkPolicy fenced to the configured panel IPs; image and chart published to GHCR on a tag. |
+
+### Supported panels
+
+| Panel | Text | Clear | Brightness | Frames | GIF URL |
+| ----- | ---- | ----- | ---------- | ------ | ------- |
+| Divoom Pixoo-64 (vendor firmware) | yes | yes | yes | yes (≤40 frames) | yes |
+| Ulanzi TC002 / TC001 with Awtrix NG | yes | yes (dismiss) | yes | `501` | `501` |
+
+Anything else is a driver away: the registry is a small interface, and the
+HTTP layer already reports `501` for operations a panel cannot do.
 
 ## Status
 
 - Text: implemented for both panels.
-- Animation frames: implemented for the Pixoo-64. Awtrix frames are not wired
-  up yet (the TC002 driver returns `501`).
-- Scheduling / event sources: not yet. Callers drive the API.
+- Animation: implemented for the Pixoo-64 over both paths — uploaded frames and
+  a GIF URL the panel fetches and loops itself. Awtrix frames are not wired up
+  yet (the TC002 driver returns `501` for both).
+- Scheduling / event sources: not yet. Callers drive the API, apart from the
+  optional weather idle loop.
 
-## Hardware and pairing
+## Documentation
 
-### Divoom Pixoo-64
+- [`docs/devices/`](docs/devices/) — pairing, static-IP setup and behaviour
+  notes for each panel family, plus the constraints they share: no auth on the
+  device side, no TLS, one writer, pinned addresses.
+- [`docs/networking.md`](docs/networking.md) — how the cluster reaches the
+  panels (ingress, Service, NetworkPolicy) and where TLS stops.
+- [`docs/research/display-devices-apis.md`](docs/research/display-devices-apis.md)
+  — source-linked research on both vendor APIs, including the conflicts between
+  sources and which one this implementation followed.
 
-1. Install the official Divoom app and pair the panel over Bluetooth.
-2. Add the device to your 2.4 GHz WiFi network from the app. The panel only
-   joins 2.4 GHz.
-3. The app shows the panel's IP under device info; you can also find it in the
-   UDM Pro client list.
-4. Give it a **DHCP reservation** on the UDM Pro (Client Devices → device →
-   Settings → Fixed IP Address). Every cluster manifest refers to this address.
-5. The panel answers the vendor's local HTTP API on port 80 (`POST /post` with
-   a JSON `Command` envelope). No account, cloud round-trip or token is needed
-   for text, brightness or frame upload.
-6. Content pushed this way only renders on the panel's **custom channel**
-   (index 3); the driver selects it before every write. If someone swipes the
-   panel to a clock face, the next write brings the custom channel back.
-
-Divoom's cloud endpoint `Device/ReturnSameLANDevice` is the only discovery
-mechanism the vendor exposes, and it matches on the *caller's* public IP. A pod
-egressing through a different NAT than the phone used at pairing time gets an
-empty list even though the panel is reachable — another reason to pin the
-address rather than discover it.
-
-### Ulanzi TC002
-
-The stock Ulanzi firmware is app-only and has no local API, so the panel is
-reflashed once with [Awtrix 3](https://github.com/Blueforcer/awtrix3) custom
-firmware. Awtrix 3 serves an HTTP API on port 80 with no authentication:
-
-1. Flash Awtrix 3 over USB (the project's web flasher or `esptool`).
-2. On first boot the panel raises its own WiFi access point; connect to it and
-   set your WiFi credentials plus a **static IP or DHCP reservation**.
-3. Confirm the panel answers: `curl http://<ip>/api/stats`.
-4. Reserve that address on the UDM Pro, same as the Pixoo.
-
-Because both panels listen on plain HTTP with no auth, they are LAN-only
-devices. Do not expose them to the internet; the cluster service is the only
-thing that should talk to them.
-
-## Network path from the cluster
-
-```
-caller (pod / LAN client)
-  -> displays.hcf (Traefik ingress, 10.0.0.200)
-  -> displays Service (namespace displays)
-  -> displayd pod
-  -> http://10.0.0.61:80 (Pixoo-64, DHCP reservation)
-  -> http://10.0.0.62:80 (TC002, DHCP reservation)
-```
-
-- The pods reach the panels over the `10.0.0.0/24` LAN the same way the nodes
-  do; no host networking, port-forward or extra route is needed.
-- `deploy/k8s/networkpolicy.yaml` fences the pod to exactly those two IPs on
-  port 80 plus DNS. If a reservation moves, update the policy **and** the
-  ConfigMap — otherwise calls fail with `503`.
-- Device addresses are pinned in `deploy/k8s/configmap.yaml`. NetworkPolicy
-  cannot match a DNS name, so hostnames are only useful if you also forward
-  CoreDNS to the UDM Pro resolver.
-- Traffic to the panels stays plain HTTP. TLS terminates at Traefik on the
-  ingress side; the device hop is inside the LAN.
+The rest of this README covers the service itself: the API, animation assets,
+the weather loop, deployment and release.
 
 ## API
 
@@ -93,9 +86,10 @@ When `DISPLAYS_API_TOKEN` is set, every `/v1` call needs
 | GET    | `/v1/devices`                     | List panels; `?probe=1` checks them |
 | GET    | `/v1/devices/{name}`              | Probe one panel                    |
 | POST   | `/v1/devices/{name}/text`         | Draw or scroll text                |
-| POST   | `/v1/devices/{name}/clear`        | Blank the panel                    |
+| POST   | `/v1/devices/{name}/clear`        | Dismiss the message / blank the panel |
 | POST   | `/v1/devices/{name}/brightness`   | Set backlight 0-100                |
 | POST   | `/v1/devices/{name}/frames`       | Upload an animation (Pixoo only)   |
+| POST   | `/v1/devices/{name}/gif`          | Play a GIF the panel fetches (Pixoo only) |
 
 ### Text
 
@@ -111,16 +105,10 @@ Fields: `text` (required, ≤512 chars), `color` (`#RRGGBB`), `font`, `speed`
 `stack`, `wakeup`, `icon`. Unknown fields are rejected so typos fail loudly.
 `stack`, `wakeup` and `icon` only apply to the Awtrix panel.
 
-Panel quirks the driver hides, but that callers should know about:
-
-- The Pixoo has no static text overlay: `Draw/SendHttpText` always scrolls
-  left, so `scroll:false` only documents intent. Anything longer than 64 px
-  keeps scrolling until it has passed.
-- The Pixoo ignores text while it is showing a clock face; the driver selects
-  the custom channel first, which is what makes the text appear.
-- Awtrix uppercases text by default through a global panel setting. The driver
-  sends `textCase: 2` so text shows exactly as sent, whatever the panel's
-  global setting is.
+Per-device quirks that the driver hides but callers should know about —
+Pixoo scrolling and clock faces, Awtrix `textCase`, strict validation and its
+notification queue, and what `clear` means on each panel — are documented in
+[`docs/devices/`](docs/devices/).
 
 Response codes: `200` displayed, `400` bad request, `401` bad token, `404`
 unknown device, `501` operation unsupported by that panel, `503` panel
@@ -141,13 +129,111 @@ frames** per upload; the driver rejects more rather than letting the panel
 crash. The Pixoo also stops answering after roughly 300 updates, which is why
 every write resets its buffer first.
 
+The upload is keyed by an id the panel hands out, so the driver reads it with
+`Draw/GetHttpGifId` after resetting the buffer and sends every frame under that
+id. This is not bookkeeping a caller can skip: `Draw/ResetHttpGifId` does not
+roll the counter back, and an upload under a stale id is accepted
+(`error_code: 0`) but leaves a single frozen frame on the panel. Frames of one
+animation must also share the id — sending a fresh id per frame turns the upload
+into a series of one-frame animations, which plays through once and stops
+instead of looping.
+
+### GIF by URL
+
+```bash
+curl -sS -X POST http://displays.hcf/v1/devices/pixoo-64/gif \
+  -H 'Authorization: Bearer <token>' \
+  -d '{"url":"http://10.0.0.5:8000/weather.gif"}'
+```
+
+`url` must be absolute http(s) and reachable **from the panel**, not from the
+cluster: the panel downloads and loops the file itself. That is the advantage —
+a real GIF, no 40-frame ceiling, no 8-second paced upload — and the catch: the
+panel acknowledges `Device/PlayTFGif` before it fetches anything and answers
+`error_code: 0` even when the URL is unreachable. A `200` from this endpoint
+means "accepted", not "on screen". If you need proof, serve the file from a host
+whose access log you can read and look for a request from the panel's address.
+
+A pod cannot be the file host unless the panel can route to it, so in practice
+the GIF lives on a LAN host (a NAS, Home Assistant's `/local`, or a small static
+server next to the panels).
+
+### Ready-made animations
+
+`assets/animations/seattle-ferry/` is a weather set: a Washington State Ferries
+boat crossing Elliott Bay in front of the Seattle skyline, one 40-frame loop for
+every weather condition, each in a day and a night variant:
+
+```
+assets/animations/seattle-ferry/
+  manifest.json            condition -> {day, night} files, WMO codes, defaults
+  <condition>-day.gif      clear, partly-cloudy, cloudy, fog, drizzle, rain,
+  <condition>-night.gif    thunderstorm, snow, windy
+  previews/                frame 0 of each variant (review only, not embedded)
+  contact-sheet.png        every variant side by side (review only)
+```
+
+The service side reads the manifest, never hard-coded file names.
+`assets.Animations` embeds every manifest and GIF, and `internal/animset` turns a
+forecast reading into the loop to show:
+
+```go
+set, _ := animset.Load(assets.Animations, assets.SeattleFerry)
+cond := set.Choose(wmoCode, windKPH)            // e.g. 63, 12 -> "rain"
+frames, delayMS, _ := set.Frames(cond, animset.Night) // for device.Framer
+gifBytes, _ := set.GIF(cond, animset.Day)       // to host for /gif
+```
+
+`Choose` maps a WMO weather code (Open-Meteo's `weather_code`) through the
+manifest, falls back to `default_condition` for codes it does not know, and
+switches to `windy` at `windy_kph` or above, but only over clear, partly cloudy
+or cloudy skies, so wind never hides rain or fog.
+
+`tools/pixelframes/` is the generator — a dependency-free Python tool that
+renders raw frames for the panel, a looping GIF, and the exact JSON body the
+frames endpoint takes:
+
+```bash
+make animations                                   # rebuild the whole ferry set
+python3 tools/pixelframes/pixelframes.py --list-scenes
+python3 tools/pixelframes/pixelframes.py --scene seattle-ferry-rain-night \
+  --out out --upload http://<displayd>/v1/devices/pixoo-64/frames
+```
+
+It enforces the panel's 40-frame ceiling and keeps every scrolling element on a
+whole number of passes per loop, so the animation does not jump when the panel
+restarts it. Adding a scene is a small module in `tools/pixelframes/scenes/`; see
+[`tools/pixelframes/README.md`](tools/pixelframes/README.md).
+
+### Weather idle loop
+
+With a `weather_idle` block in the config, displayd keeps the seattle-ferry
+loop matching the current weather on one panel:
+
+```json
+"weather_idle": {"device": "pixoo-64", "latitude": 47.6062, "longitude": -122.3321,
+                 "interval_minutes": 15, "hold_minutes": 5}
+```
+
+Every `interval_minutes` (default 15) it reads `weather_code`, `wind_speed_10m`
+and `is_day` from Open-Meteo (no API key), picks the variant with `Choose`, and
+uploads it. It re-uploads only when the variant changes or something else drew
+over it, and it stays off the panel for `hold_minutes` after any API write
+(text, frames, gif, clear). The pod needs HTTPS egress, which the
+NetworkPolicy allows to public addresses on 443.
+
 ## Local development
 
 ```bash
+make lint          # gofmt, vet, staticcheck, govulncheck, actionlint
 go test ./...
 DISPLAYS_CONFIG=config.example.json go run ./cmd/displayd -listen :8080
 curl -sS localhost:8080/v1/devices?probe=1
 ```
+
+`make lint` runs the same targets CI runs; the linter versions are pinned in
+the `Makefile`. CI additionally lints the `Dockerfile` (hadolint) and
+`tools/pixelframes` (ruff).
 
 `config.example.json` uses the placeholder reservations `10.0.0.61` /
 `10.0.0.62`; edit it to match yours.
@@ -159,14 +245,25 @@ curl -sS localhost:8080/v1/devices?probe=1
 kubectl -n displays create secret generic displays-api \
   --from-literal=token="$(openssl rand -hex 24)"
 
-kubectl apply -k deploy/k8s
+helm upgrade --install displays deploy/helm/displays \
+  -n displays --create-namespace \
+  -f deploy/helm/displays/examples/hcf-values.yaml
 ```
+
+The chart (`deploy/helm/displays`) renders the ConfigMap, Deployment, Service,
+optional Ingress and NetworkPolicy from values; `examples/hcf-values.yaml` holds
+the house's panels, location and hostnames. It never renders a Secret: the API
+token is read from `apiToken.existingSecret` (optional, so a missing Secret just
+disables auth). One replica, `Recreate`, the security contexts and the GPU-node
+exclusion are fixed in the templates, not values. `make chart-check` lints,
+kubeconforms the rendered manifests and runs `go test ./deploy/helm/`, which
+feeds the rendered `config.json` through `internal/config`.
 
 Then add the UDM Pro DNS records (`displays.hcf` and
 `*.hcf.haltcatchfire.io` → `10.0.0.200`) as described in
 [`hcf-infra/docs/unifi-router-changes.md`](../hcf-infra/docs/unifi-router-changes.md).
-From inside the cluster, callers can skip the ingress and use
-`http://displays.displays.svc.cluster.local`.
+The ingress, Service and NetworkPolicy path is described in
+[`docs/networking.md`](docs/networking.md).
 
 Verify:
 
@@ -180,30 +277,45 @@ curl -sS http://displays.hcf/v1/devices?probe=1 -H 'Authorization: Bearer <token
 
 If `probe=1` reports a panel offline, check the DHCP reservation first, then
 the NetworkPolicy IP. The probe is a read-only command on each panel
-(`Channel/GetIndex` for the Pixoo, `GET /api/stats` for Awtrix), so it also
+(`Channel/GetIndex` for the Pixoo, `GET /api/v1/device` for Awtrix), so it also
 proves the IP still points at the right kind of device.
 
-## Device behaviour worth knowing before you build on this
+## Release
 
-- **Pixoo writes are paced.** The panel's renderer is single-threaded and drops
-  bursts without an error, and has been observed to freeze after roughly 300
-  consecutive pushes. The driver keeps at least 200 ms between commands and
-  resets the drawing buffer before each write. A 40-frame animation therefore
-  takes ~8 s to upload.
-- **Animations have two paths.** Frame-by-frame `Draw/SendHttpGif` (what this
-  service does, ≤40 frames) or `Device/PlayTFGif` with `FileType: 2`, which
-  hands the panel a URL to download and loop — no frame ceiling, but it returns
-  `error_code: 0` even when the download fails, so it needs an out-of-band
-  check. Not wired up here yet.
-- **Awtrix has no raw-pixel API.** Animation on the TC002 means `/api/custom`
-  apps (persistent, re-rendering) or uploading an 8×8 GIF icon to the device's
-  icon folder. That is the shape the Awtrix `Framer` implementation should take.
-- **Neither panel speaks TLS**, so the device hop stays plain HTTP inside the
-  LAN and the ingress is the only TLS boundary.
+CI (`.github/workflows/ci.yml`) runs on every push to `main` and every pull
+request, and publishes nothing:
 
-Research notes with per-claim source links, including the conflicts between
-sources and which one this implementation followed, are in
-[`docs/research/display-devices-apis.md`](docs/research/display-devices-apis.md).
+- **lint** — `make lint` (gofmt, vet, staticcheck, govulncheck, actionlint)
+- **dockerfile** — hadolint over the image build
+- **python** — ruff over `tools/pixelframes`
+- **test** — build, vet, tests, `make chart-check` (helm lint, kubeconform,
+  rendered-config tests) and an image build
+
+`.github/workflows/release.yml` publishes on a `vX.Y.Z` tag:
+
+1. Bump `version` and `appVersion` in `deploy/helm/displays/Chart.yaml` to
+   `X.Y.Z` and merge.
+2. `git tag vX.Y.Z && git push origin vX.Y.Z`
+
+The workflow fails before building if the tag is malformed or disagrees with
+`Chart.yaml`. The lint job (same `make lint`, hadolint and ruff as CI), the
+test suite and the chart checks all gate the publish jobs, so a red check means
+nothing reaches GHCR. It then publishes:
+
+- `ghcr.io/csubj/displays:{X.Y.Z, vX.Y.Z, sha-<commit>}` (linux/amd64, with a
+  build-provenance attestation; no `latest`)
+- `oci://ghcr.io/csubj/charts/displays` at `X.Y.Z` (attested too)
+
+and checks both pull anonymously before creating the GitHub release with the
+chart `.tgz` attached. Re-run a release with *Run workflow* and the existing
+tag. Auth is the workflow `GITHUB_TOKEN`; no PAT. On the very first release, set
+both GHCR packages to **public**, otherwise `verify-public` fails (and the
+cluster could not pull them either).
+
+```bash
+helm install displays oci://ghcr.io/csubj/charts/displays --version X.Y.Z \
+  -n displays --create-namespace -f my-values.yaml
+```
 
 ## Layout
 
@@ -211,17 +323,27 @@ sources and which one this implementation followed, are in
 cmd/displayd/          service entrypoint
 internal/device/       device model + interface
 internal/device/pixoo/ Divoom Pixoo local API driver
-internal/device/awtrix/Ulanzi TC002 (Awtrix 3) driver
+internal/device/awtrix/Ulanzi TC002 (Awtrix NG) driver
 internal/httpapi/      HTTP API
 internal/registry/     config -> drivers
-deploy/k8s/            namespace, config, deployment, service, ingress, netpol
+deploy/helm/displays/   Helm chart (config, deployment, service, ingress, netpol)
+tools/pixelframes/     pixel-art animation generator (Python, stdlib only)
+assets/                embedded animation sets (manifest + GIFs per set)
+internal/animset/      manifest loader: weather reading -> GIF / frames
+internal/idle/         weather idle loop
+internal/weather/      Open-Meteo client
+docs/devices/          per-panel setup and behaviour notes
+docs/networking.md     cluster-to-panel path (ingress, NetworkPolicy, TLS)
 ```
 
 ## Roadmap
 
-1. **Animation** — finish Awtrix frame support (Awtrix renders text/icons and a
-   `draw` instruction list rather than raw frames; map `device.Frame` onto that)
-   and add a `POST /v1/devices/{name}/gif` that accepts a GIF and slices it.
+1. **Animation** — finish Awtrix frame support. Awtrix NG renders text, icons
+   and a `draw` command list rather than raw frames; map `device.Frame` onto a
+   pushed app (an animated GIF icon, or `draw` commands) instead, and add
+   `PlayGIF` once the icon-URL path is confirmed. A
+   `POST /v1/devices/{name}/gif` that takes an uploaded GIF, stores it and then
+   points the panel at it would make the Pixoo path self-contained.
 2. **Scenes / presets** — named layouts composed by the service, so callers ask
    for `weather` instead of pixel geometry.
 3. **Event sources** — an in-service scheduler (time of day, sunrise/sunset) and

@@ -1,0 +1,139 @@
+// Package helm_test renders the displays chart with the helm CLI and checks
+// that the rendered config.json passes the service's own config loader, that
+// the fixed invariants survive any values, and that cross-field errors fail
+// the render. Skipped when helm is not on PATH.
+package helm_test
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/csubj/displays/internal/config"
+)
+
+const chart = "displays"
+
+func render(t *testing.T, args ...string) (string, error) {
+	t.Helper()
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm not installed")
+	}
+	cmd := exec.Command("helm", append([]string{"template", "displays", chart, "-n", "displays"}, args...)...)
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+func mustRender(t *testing.T, args ...string) string {
+	t.Helper()
+	out, err := render(t, args...)
+	if err != nil {
+		t.Fatalf("helm template %v: %v\n%s", args, err, out)
+	}
+	return out
+}
+
+// configJSON pulls the config.json block scalar out of the rendered ConfigMap.
+func configJSON(t *testing.T, manifests string) string {
+	t.Helper()
+	_, after, ok := strings.Cut(manifests, "  config.json: |\n")
+	if !ok {
+		t.Fatal("rendered output has no config.json")
+	}
+	var b strings.Builder
+	for _, line := range strings.Split(after, "\n") {
+		if !strings.HasPrefix(line, "    ") && strings.TrimSpace(line) != "" {
+			break
+		}
+		b.WriteString(strings.TrimPrefix(line, "    ") + "\n")
+	}
+	return b.String()
+}
+
+func TestExampleConfigLoads(t *testing.T) {
+	out := mustRender(t, "-f", "displays/examples/hcf-values.yaml")
+	p := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(p, []byte(configJSON(t, out)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DISPLAYS_API_TOKEN", "")
+	cfg, err := config.Load(p)
+	if err != nil {
+		t.Fatalf("rendered config rejected by internal/config: %v", err)
+	}
+	if len(cfg.Devices) != 2 || cfg.WeatherIdle == nil || cfg.WeatherIdle.Device != "pixoo-64" ||
+		cfg.WeatherIdle.IntervalMinutes != 15 {
+		t.Fatalf("unexpected config %+v", cfg)
+	}
+	for _, kind := range []string{"kind: ConfigMap", "kind: Deployment", "kind: Service", "kind: Ingress", "kind: NetworkPolicy"} {
+		if !strings.Contains(out, kind) {
+			t.Errorf("missing %s", kind)
+		}
+	}
+	if strings.Contains(out, "kind: Secret\n") {
+		t.Error("chart must not render a Secret")
+	}
+}
+
+func TestInvariants(t *testing.T) {
+	out := mustRender(t, "-f", "displays/examples/hcf-values.yaml")
+	for _, want := range []string{
+		"replicas: 1", "type: Recreate", "runAsNonRoot: true", "readOnlyRootFilesystem: true",
+		"allowPrivilegeEscalation: false", "key: nvidia.com/gpu.present", "optional: true",
+		"checksum/config:", "cidr: 10.0.0.61/32", "port: 443",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("rendered chart lacks %q", want)
+		}
+	}
+}
+
+func TestDefaultsAreNarrow(t *testing.T) {
+	out := mustRender(t, "--set", "devices[0].name=p,devices[0].kind=pixoo,devices[0].address=10.0.0.9")
+	if strings.Contains(out, "kind: Ingress") {
+		t.Error("ingress rendered while disabled")
+	}
+	if strings.Contains(out, "port: 443") || strings.Contains(out, "weather_idle") {
+		t.Error("weather egress/config rendered while weatherIdle disabled")
+	}
+}
+
+func TestChecksumFollowsConfig(t *testing.T) {
+	sum := func(addr string) string {
+		out := mustRender(t, "--set", "devices[0].name=p,devices[0].kind=pixoo,devices[0].address="+addr)
+		_, after, _ := strings.Cut(out, "checksum/config: ")
+		line, _, _ := strings.Cut(after, "\n")
+		return line
+	}
+	if sum("10.0.0.9") == sum("10.0.0.10") {
+		t.Error("checksum/config did not change with device address")
+	}
+}
+
+func TestRejects(t *testing.T) {
+	base := "devices[0].name=pixoo,devices[0].kind=pixoo,devices[0].address=10.0.0.9"
+	cases := map[string][]string{
+		"no devices":             {},
+		"duplicate device name":  {"--set", base + ",devices[1].name=pixoo,devices[1].kind=awtrix,devices[1].address=10.0.0.8"},
+		"is not in devices":      {"--set", base + ",weatherIdle.enabled=true,weatherIdle.device=ghost,weatherIdle.latitude=47,weatherIdle.longitude=-122"},
+		"needs frame uploads":    {"--set", "devices[0].name=tc,devices[0].kind=awtrix,devices[0].address=10.0.0.9,weatherIdle.enabled=true,weatherIdle.device=tc,weatherIdle.latitude=47,weatherIdle.longitude=-122"},
+		"latitude and longitude": {"--set", base + ",weatherIdle.enabled=true,weatherIdle.device=pixoo"},
+		"kind":                   {"--set", "devices[0].name=x,devices[0].kind=lametric,devices[0].address=10.0.0.9"},
+	}
+	for want, args := range cases {
+		out, err := render(t, args...)
+		if err == nil {
+			t.Errorf("%s: render succeeded", want)
+			continue
+		}
+		msg := want
+		if want == "no devices" {
+			msg = "at least one panel"
+		}
+		if !strings.Contains(out, msg) {
+			t.Errorf("%s: error does not mention %q:\n%s", want, msg, out)
+		}
+	}
+}

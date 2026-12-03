@@ -1,0 +1,229 @@
+# Release: a vX.Y.Z tag lints, tests and publishes
+#   image  ghcr.io/<owner>/displays:{X.Y.Z, vX.Y.Z, sha-<commit>}   (+ provenance)
+#   chart  oci://ghcr.io/<owner>/charts/displays:X.Y.Z
+# then checks both pull anonymously and creates the GitHub release.
+#
+# Lint (make lint, hadolint, ruff), the test suite and the chart checks all gate
+# the publish jobs: nothing reaches GHCR from a red pipeline.
+#
+# To cut a release: bump deploy/helm/displays/Chart.yaml version AND appVersion
+# to X.Y.Z, merge, then `git tag vX.Y.Z && git push origin vX.Y.Z`.
+# workflow_dispatch re-runs the release for an existing tag (same artifacts).
+#
+# First release only: set both GHCR packages (displays, charts/displays) to
+# public in the package settings; the verify-public job fails until you do.
+name: release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to (re)publish, e.g. v0.2.0
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+  CHART_DIR: deploy/helm/displays
+  HELM_VERSION: v3.16.3
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      sha: ${{ steps.version.outputs.sha }}
+      image: ${{ steps.version.outputs.image }}
+      chart_repo: ${{ steps.version.outputs.chart_repo }}
+    steps:
+      - name: tag is vX.Y.Z
+        run: |
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::tag '$TAG' is not vMAJOR.MINOR.PATCH"; exit 1
+          fi
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
+      - name: tag, Chart version and appVersion agree
+        id: version
+        run: |
+          v="${TAG#v}"
+          cv=$(awk '/^version:/{print $2}' "$CHART_DIR/Chart.yaml" | tr -d '"')
+          av=$(awk '/^appVersion:/{print $2}' "$CHART_DIR/Chart.yaml" | tr -d '"')
+          if [ "$cv" != "$v" ] || [ "$av" != "$v" ]; then
+            echo "::error::tag $TAG but Chart.yaml version=$cv appVersion=$av; all three must match"; exit 1
+          fi
+          owner=$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
+          {
+            echo "version=$v"
+            echo "sha=$(git rev-parse --short=12 HEAD)"
+            echo "image=ghcr.io/$owner/displays"
+            echo "chart_repo=oci://ghcr.io/$owner/charts"
+          } >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: azure/setup-helm@v4
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - name: go build / vet / test
+        run: |
+          go build ./...
+          go vet ./...
+          go test ./...
+      - name: chart lint, kubeconform, rendered-config tests
+        run: make chart-check
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - name: gofmt, vet, staticcheck, govulncheck, actionlint
+        run: make lint
+      - uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: Dockerfile
+      - uses: astral-sh/ruff-action@v3
+        with:
+          args: check tools
+  image:
+    needs: [verify, lint]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
+      - name: commit timestamp (reproducible layers)
+        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          tags: |
+            ${{ needs.verify.outputs.image }}:${{ needs.verify.outputs.version }}
+            ${{ needs.verify.outputs.image }}:v${{ needs.verify.outputs.version }}
+            ${{ needs.verify.outputs.image }}:sha-${{ needs.verify.outputs.sha }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ needs.verify.outputs.version }}
+          outputs: type=image,rewrite-timestamp=true
+        env:
+          SOURCE_DATE_EPOCH: ${{ env.SOURCE_DATE_EPOCH }}
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ needs.verify.outputs.image }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+  chart:
+    needs: [verify, image]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
+      - uses: azure/setup-helm@v4
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - name: package
+        run: helm package "$CHART_DIR" --destination dist
+      - name: push
+        id: push
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
+          out=$(helm push "dist/displays-${{ needs.verify.outputs.version }}.tgz" "${{ needs.verify.outputs.chart_repo }}" 2>&1)
+          echo "$out"
+          echo "digest=$(echo "$out" | awk '/^Digest:/{print $2}')" >> "$GITHUB_OUTPUT"
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ needs.verify.outputs.chart_repo }}/displays
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chart
+          path: dist/*.tgz
+
+  verify-public:
+    needs: [verify, image, chart]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: azure/setup-helm@v4
+        with:
+          version: ${{ env.HELM_VERSION }}
+      - name: anonymous pull of image and chart
+        run: |
+          docker logout ghcr.io || true
+          helm registry logout ghcr.io || true
+          docker pull "${{ needs.verify.outputs.image }}:v${{ needs.verify.outputs.version }}" || {
+            echo "::error::image is not anonymously pullable; set the GHCR package to public"; exit 1; }
+          helm pull "${{ needs.verify.outputs.chart_repo }}/displays" --version "${{ needs.verify.outputs.version }}" || {
+            echo "::error::chart is not anonymously pullable; set the GHCR package charts/displays to public"; exit 1; }
+
+  github-release:
+    needs: [verify, image, chart, verify-public]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: chart
+          path: dist
+      - name: create or update release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          V: ${{ needs.verify.outputs.version }}
+          IMAGE: ${{ needs.verify.outputs.image }}
+          CHART_REPO: ${{ needs.verify.outputs.chart_repo }}
+          DIGEST: ${{ needs.image.outputs.digest }}
+        run: |
+          cat > notes.md <<NOTES
+          ## Artifacts
+
+          - Image: \`$IMAGE:v$V\` (also \`$V\`, \`sha-${{ needs.verify.outputs.sha }}\`), digest \`$DIGEST\`
+          - Chart: \`helm install displays $CHART_REPO/displays --version $V\`
+
+          Verify provenance: \`gh attestation verify oci://$IMAGE:v$V --owner ${{ github.repository_owner }}\`
+          NOTES
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/*.tgz --clobber
+          else
+            gh release create "$TAG" dist/*.tgz --title "$TAG" --notes-file notes.md --generate-notes --verify-tag
+          fi

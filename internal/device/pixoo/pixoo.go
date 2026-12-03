@@ -6,11 +6,17 @@
 // non-zero error_code means the command was rejected and the panel keeps
 // showing the previous frame.
 //
-// Two firmware behaviours drive the shape of this driver:
+// Three firmware behaviours drive the shape of this driver:
 //
 //   - Text is an overlay on the drawing buffer, so the panel must be on its
 //     custom channel and the buffer must be reset before new content. Text
 //     sent while a clock face is showing is silently ignored.
+//   - Animation uploads are keyed by an id the panel hands out. It must be read
+//     with Draw/GetHttpGifId: Draw/ResetHttpGifId does not reset that counter,
+//     and an upload carrying a stale id is accepted (error_code 0) but leaves
+//     a single frozen frame on screen. Measured on a Pixoo-64: after a reset,
+//     GetHttpGifId still returned the last used id, and a hardcoded PicID of 1
+//     froze the panel while the returned id animated.
 //   - The panel caches aggressively and stops answering after roughly 300
 //     updates; a periodic Draw/ResetHttpGifId (which every write here does)
 //     keeps it alive.
@@ -24,6 +30,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -72,7 +79,9 @@ type Client struct {
 	// textID rotates so consecutive messages replace each other instead of
 	// piling up in the panel's 20 text slots.
 	textID atomic.Int32
-	// picID identifies an uploaded animation.
+	// picID is only a fallback: the id for an upload normally comes from
+	// Draw/GetHttpGifId, but some firmware answers that command without a
+	// PicId. In that case this counter keeps uploads from reusing an id.
 	picID atomic.Int32
 
 	// lastWrite is the start time of the most recent request, used by pace to
@@ -111,9 +120,29 @@ func (c *Client) Name() string      { return c.name }
 func (c *Client) Kind() device.Kind { return device.KindPixoo }
 func (c *Client) Size() (int, int)  { return c.width, c.height }
 
+// response is the panel's reply envelope. error_code is normally 0, but the
+// firmware also answers with a string for a malformed command, so it is kept
+// raw rather than decoded into an int.
 type response struct {
-	ErrorCode   int `json:"error_code"`
-	ReturnValue int `json:"ReturnValue"`
+	ErrorCode   json.RawMessage `json:"error_code"`
+	ReturnValue int             `json:"ReturnValue"`
+	PicId       int             `json:"PicId"`
+	SelectIndex int             `json:"SelectIndex"`
+}
+
+// errorDetail returns "" for an accepted command and otherwise the panel's own
+// reason. A reply without an error_code counts as accepted: the firmware omits
+// the field on some commands.
+func (r response) errorDetail() string {
+	raw := strings.TrimSpace(string(r.ErrorCode))
+	if raw == "" || raw == "0" || raw == `"0"` {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(r.ErrorCode, &s) == nil {
+		return "device rejected command: " + s
+	}
+	return "device rejected command (error_code " + raw + ")"
 }
 
 // pace waits out minWriteGap since the previous request. Callers hold c.mu.
@@ -133,6 +162,12 @@ func (c *Client) pace(ctx context.Context) error {
 
 // post sends one command envelope and checks the panel's error code.
 func (c *Client) post(ctx context.Context, payload any) error {
+	return c.postInto(ctx, payload, nil)
+}
+
+// postInto sends one command envelope, checks the error code and, when out is
+// not nil, decodes the reply into it.
+func (c *Client) postInto(ctx context.Context, payload any, out any) error {
 	if err := c.pace(ctx); err != nil {
 		return err
 	}
@@ -153,7 +188,7 @@ func (c *Client) post(ctx context.Context, payload any) error {
 	if err != nil {
 		return fmt.Errorf("pixoo %s: %w: %w", c.name, device.ErrDeviceOffline, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	if err != nil {
@@ -167,8 +202,13 @@ func (c *Client) post(ctx context.Context, payload any) error {
 	if err := json.Unmarshal(raw, &r); err != nil {
 		return fmt.Errorf("pixoo %s: decode response %q: %w", c.name, strings.TrimSpace(string(raw)), err)
 	}
-	if r.ErrorCode != 0 {
-		return fmt.Errorf("pixoo %s: device rejected command (error_code %d)", c.name, r.ErrorCode)
+	if detail := r.errorDetail(); detail != "" {
+		return fmt.Errorf("pixoo %s: %s", c.name, detail)
+	}
+	if out != nil {
+		if err := json.Unmarshal(raw, out); err != nil {
+			return fmt.Errorf("pixoo %s: decode reply %q: %w", c.name, strings.TrimSpace(string(raw)), err)
+		}
 	}
 	return nil
 }
@@ -186,6 +226,18 @@ func (c *Client) selectChannel(ctx context.Context) error {
 // resetBuffer clears the custom channel's drawing buffer and any uploaded GIF.
 func (c *Client) resetBuffer(ctx context.Context) error {
 	return c.post(ctx, map[string]any{"Command": "Draw/ResetHttpGifId"})
+}
+
+// animationID asks the panel which id the next upload must carry. This is not
+// optional housekeeping: the firmware keeps its own counter, Draw/ResetHttpGifId
+// does not roll it back, and frames sent under an id the panel is not expecting
+// are accepted but never played (the panel ends up showing one frozen frame).
+func (c *Client) animationID(ctx context.Context) (int, error) {
+	var r response
+	if err := c.postInto(ctx, map[string]any{"Command": "Draw/GetHttpGifId"}, &r); err != nil {
+		return 0, err
+	}
+	return r.PicId, nil
 }
 
 func alignCode(a device.Align) int {
@@ -309,8 +361,14 @@ func (c *Client) Probe(ctx context.Context) error {
 }
 
 // SendFrames uploads an animation frame by frame. Each frame must be raw RGB24
-// (Width*Height*3 bytes). The panel shows the animation as soon as the last
-// frame arrives.
+// (Width*Height*3 bytes). The panel plays the animation once the last frame of
+// the id it handed out has arrived, and loops it until the next write.
+//
+// The upload id comes from the panel (Draw/GetHttpGifId) after the buffer reset;
+// see animationID for why a client-side counter is not enough. Frames of one
+// animation must share that id: an upload whose PicID changes per frame is
+// treated as a series of one-frame animations, which plays through once and
+// then stops instead of looping.
 func (c *Client) SendFrames(ctx context.Context, frames []device.Frame, frameDelayMS int) error {
 	if len(frames) == 0 {
 		return c.Clear(ctx)
@@ -347,7 +405,16 @@ func (c *Client) SendFrames(ctx context.Context, frames []device.Frame, frameDel
 		return err
 	}
 
-	picID := int(c.picID.Add(1))
+	picID, err := c.animationID(ctx)
+	if err != nil {
+		return fmt.Errorf("pixoo %s: read animation id: %w", c.name, err)
+	}
+	if picID == 0 {
+		// Pixoo-64 II firmware acknowledges Draw/GetHttpGifId without a PicId
+		// (see the maintained HA integration). Fall back to a local counter so
+		// consecutive animations still carry distinct ids.
+		picID = int(c.picID.Add(1))
+	}
 	for i, f := range frames {
 		payload := struct {
 			Command   string `json:"Command"`
@@ -373,6 +440,43 @@ func (c *Client) SendFrames(ctx context.Context, frames []device.Frame, frameDel
 	return nil
 }
 
+// PlayGIF asks the panel to download a GIF and loop it. Unlike SendFrames there
+// is no frame ceiling and no upload pacing, because the panel fetches the file
+// itself; that makes this the only path that renders a real GIF on this
+// firmware.
+//
+// The command is acknowledged before the download happens: the panel answers
+// {"error_code":0} even when the URL is unreachable, so success here means
+// "accepted", not "playing". To prove delivery, serve the file yourself and
+// watch the access log for a request from the panel's address.
+func (c *Client) PlayGIF(ctx context.Context, g device.GIF) error {
+	u, err := url.Parse(g.URL)
+	if err != nil {
+		return fmt.Errorf("pixoo %s: gif url %q: %w", c.name, g.URL, err)
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("pixoo %s: gif url %q must be an absolute http(s) URL", c.name, g.URL)
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	// PlayTFGif drives the display itself, but selecting the custom channel
+	// first keeps the result visible if someone swiped to a clock face.
+	if err := c.selectChannel(ctx); err != nil {
+		return err
+	}
+	return c.post(ctx, struct {
+		Command  string `json:"Command"`
+		FileType int    `json:"FileType"`
+		FileName string `json:"FileName"`
+	}{
+		Command:  "Device/PlayTFGif",
+		FileType: 2, // 2 = URL; 0 = file on the SD card, 1 = directory of files
+		FileName: g.URL,
+	})
+}
+
 func defaultColor(s string) string {
 	if s == "" {
 		return "#FFFFFF"
@@ -382,6 +486,10 @@ func defaultColor(s string) string {
 
 // compile-time checks
 var (
-	_ device.Device = (*Client)(nil)
-	_ device.Framer = (*Client)(nil)
+	_ device.Device    = (*Client)(nil)
+	_ device.Framer    = (*Client)(nil)
+	_ device.GIFPlayer = (*Client)(nil)
 )
+
+// MaxFrames is the animation length the firmware tolerates.
+func (c *Client) MaxFrames() int { return maxFrames }

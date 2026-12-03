@@ -17,7 +17,24 @@ type captured struct {
 	body   map[string]any
 }
 
-func newFakePanel(t *testing.T, errCode int) (*httptest.Server, *[]captured) {
+// fakePanel emulates the Divoom /post endpoint. picID is what
+// Draw/GetHttpGifId reports; omitPicID models firmware that acknowledges the
+// command without returning a PicId.
+type fakePanel struct {
+	errCode   any
+	picID     int
+	omitPicID bool
+}
+
+func (p *fakePanel) reply(cmd string) map[string]any {
+	out := map[string]any{"error_code": p.errCode, "ReturnValue": 0}
+	if cmd == "Draw/GetHttpGifId" && !p.omitPicID {
+		out["PicId"] = p.picID
+	}
+	return out
+}
+
+func newFakePanelWith(t *testing.T, p *fakePanel) (*httptest.Server, *[]captured) {
 	t.Helper()
 	var got []captured
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -26,11 +43,17 @@ func newFakePanel(t *testing.T, errCode int) (*httptest.Server, *[]captured) {
 			t.Errorf("fake panel: bad body: %v", err)
 		}
 		got = append(got, c)
+		cmd, _ := c.body["Command"].(string)
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"error_code": errCode, "ReturnValue": 0})
+		_ = json.NewEncoder(w).Encode(p.reply(cmd))
 	}))
 	t.Cleanup(srv.Close)
 	return srv, &got
+}
+
+func newFakePanel(t *testing.T, errCode int) (*httptest.Server, *[]captured) {
+	t.Helper()
+	return newFakePanelWith(t, &fakePanel{errCode: errCode, picID: 7})
 }
 
 func newClient(t *testing.T, srv *httptest.Server) *Client {
@@ -149,10 +172,13 @@ func TestSendFrames(t *testing.T) {
 	if err := c.SendFrames(context.Background(), frames, 250); err != nil {
 		t.Fatalf("SendFrames: %v", err)
 	}
-	if len(*got) != 4 { // select, reset, frame 0, frame 1
-		t.Fatalf("requests = %d, want 4", len(*got))
+	if len(*got) != 5 { // select, reset, get id, frame 0, frame 1
+		t.Fatalf("requests = %d, want 5", len(*got))
 	}
-	f0 := (*got)[2].body
+	if cmd, _ := (*got)[2].body["Command"].(string); cmd != "Draw/GetHttpGifId" {
+		t.Fatalf("third command = %q, want Draw/GetHttpGifId before any frame", cmd)
+	}
+	f0 := (*got)[3].body
 	if cmd, _ := f0["Command"].(string); cmd != "Draw/SendHttpGif" {
 		t.Fatalf("frame command = %q", cmd)
 	}
@@ -162,7 +188,12 @@ func TestSendFrames(t *testing.T) {
 	if off, _ := f0["PicOffset"].(float64); off != 0 {
 		t.Errorf("PicOffset = %v, want 0", off)
 	}
-	f1 := (*got)[3].body
+	// The id must be the one the panel reported, not a client-side guess: an
+	// upload under a stale id is accepted but leaves a frozen frame.
+	if id, _ := f0["PicID"].(float64); id != 7 {
+		t.Errorf("PicID = %v, want the panel's id 7", id)
+	}
+	f1 := (*got)[4].body
 	if off, _ := f1["PicOffset"].(float64); off != 1 {
 		t.Errorf("PicOffset = %v, want 1", off)
 	}
@@ -171,6 +202,74 @@ func TestSendFrames(t *testing.T) {
 	}
 	if d, _ := f0["PicData"].(string); d == "" {
 		t.Error("PicData is empty")
+	}
+}
+
+func TestSendFramesWithoutReportedID(t *testing.T) {
+	srv, got := newFakePanelWith(t, &fakePanel{errCode: 0, omitPicID: true})
+	c := newClient(t, srv)
+
+	frames := []device.Frame{
+		{Width: 64, Height: 64, Pixels: make([]byte, 64*64*3)},
+		{Width: 64, Height: 64, Pixels: make([]byte, 64*64*3)},
+	}
+	if err := c.SendFrames(context.Background(), frames, 100); err != nil {
+		t.Fatalf("SendFrames: %v", err)
+	}
+	last := (*got)[len(*got)-1].body
+	id, _ := last["PicID"].(float64)
+	if id == 0 {
+		t.Fatal("PicID = 0: a firmware without PicId still needs a non-zero upload id")
+	}
+}
+
+func TestPlayGIF(t *testing.T) {
+	srv, got := newFakePanel(t, 0)
+	c := newClient(t, srv)
+
+	if err := c.PlayGIF(context.Background(), device.GIF{URL: "http://192.168.1.13:8000/a.gif"}); err != nil {
+		t.Fatalf("PlayGIF: %v", err)
+	}
+	cmds := *got
+	if len(cmds) != 2 {
+		t.Fatalf("requests = %d, want 2 (select channel, play)", len(cmds))
+	}
+	if cmd, _ := cmds[0].body["Command"].(string); cmd != "Channel/SetIndex" {
+		t.Errorf("first command = %q, want Channel/SetIndex", cmd)
+	}
+	play := cmds[1].body
+	if cmd, _ := play["Command"].(string); cmd != "Device/PlayTFGif" {
+		t.Fatalf("command = %q, want Device/PlayTFGif", cmd)
+	}
+	if ft, _ := play["FileType"].(float64); ft != 2 {
+		t.Errorf("FileType = %v, want 2 (URL)", ft)
+	}
+	if fn, _ := play["FileName"].(string); fn != "http://192.168.1.13:8000/a.gif" {
+		t.Errorf("FileName = %q", fn)
+	}
+}
+
+func TestPlayGIFRejectsRelativeURL(t *testing.T) {
+	srv, got := newFakePanel(t, 0)
+	c := newClient(t, srv)
+	for _, u := range []string{"", "/a.gif", "a.gif", "ftp://host/a.gif"} {
+		if err := c.PlayGIF(context.Background(), device.GIF{URL: u}); err == nil {
+			t.Errorf("PlayGIF(%q) = nil, want an error", u)
+		}
+	}
+	if len(*got) != 0 {
+		t.Errorf("sent %d requests for an invalid url, want 0", len(*got))
+	}
+}
+
+func TestStringErrorCode(t *testing.T) {
+	// The firmware answers malformed commands with a string error_code; that
+	// must surface as an error, not a decode failure.
+	srv, _ := newFakePanelWith(t, &fakePanel{errCode: "Request data illegal json", picID: 1})
+	c := newClient(t, srv)
+	err := c.SendText(context.Background(), device.Text{Text: "hi"})
+	if err == nil || !strings.Contains(err.Error(), "Request data illegal json") {
+		t.Fatalf("err = %v, want the panel's reason", err)
 	}
 }
 
