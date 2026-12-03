@@ -3,7 +3,7 @@
 #   docker buildx build --platform linux/amd64 -t ghcr.io/csubj/displays:0.1.0 .
 #
 # The binary is static (CGO off), so the runtime stage is distroless/static.
-FROM golang:1.25-alpine AS build
+FROM golang:1.27-alpine AS build
 WORKDIR /src
 
 COPY go.mod ./
