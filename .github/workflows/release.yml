@@ -43,6 +43,7 @@ jobs:
       sha: ${{ steps.version.outputs.sha }}
       image: ${{ steps.version.outputs.image }}
       chart_repo: ${{ steps.version.outputs.chart_repo }}
+      chart_image: ${{ steps.version.outputs.chart_image }}
     steps:
       - name: tag is vX.Y.Z
         run: |
@@ -67,6 +68,7 @@ jobs:
             echo "sha=$(git rev-parse --short=12 HEAD)"
             echo "image=ghcr.io/$owner/displays"
             echo "chart_repo=oci://ghcr.io/$owner/charts"
+            echo "chart_image=ghcr.io/$owner/charts/displays"
           } >> "$GITHUB_OUTPUT"
       - uses: actions/setup-go@v5
         with:
@@ -160,18 +162,40 @@ jobs:
       - uses: azure/setup-helm@v4
         with:
           version: ${{ env.HELM_VERSION }}
-      - name: package
-        run: helm package "$CHART_DIR" --destination dist
+      - name: package (reproducible)
+        run: |
+          # A re-run of the same tag must produce byte-identical archives, or
+          # helm push fails with "already exists" against the published version.
+          epoch=$(git log -1 --format=%ct)
+          find "$CHART_DIR" -type f -exec touch -d "@$epoch" {} +
+          helm package "$CHART_DIR" --destination dist
       - name: push
         id: push
         run: |
+          set -o pipefail
           echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
-          out=$(helm push "dist/displays-${{ needs.verify.outputs.version }}.tgz" "${{ needs.verify.outputs.chart_repo }}" 2>&1)
+          tgz="dist/displays-${{ needs.verify.outputs.version }}.tgz"
+          if out=$(helm push "$tgz" "${{ needs.verify.outputs.chart_repo }}" 2>&1); then
+            echo "$out"
+            echo "digest=$(echo "$out" | awk '/^Digest:/{print $2}')" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           echo "$out"
-          echo "digest=$(echo "$out" | awk '/^Digest:/{print $2}')" >> "$GITHUB_OUTPUT"
+          # A re-run of an already-published tag is fine only if the archive is
+          # byte-identical; then reuse the manifest digest already in the registry.
+          helm pull "${{ needs.verify.outputs.chart_repo }}/displays" --version "${{ needs.verify.outputs.version }}" --destination /tmp/published
+          cmp -s "$tgz" "/tmp/published/$(basename "$tgz")" || {
+            echo "::error::chart ${{ needs.verify.outputs.version }} is already published with different content; bump Chart.yaml and cut a new tag"; exit 1; }
+          digest=$(curl -sSI \
+            -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+            -H "Accept: application/vnd.oci.image.manifest.v1+json" \
+            "https://ghcr.io/v2/${{ needs.verify.outputs.chart_image }}/manifests/${{ needs.verify.outputs.version }}" \
+            | awk 'tolower($1)=="docker-content-digest:"{print $2}' | tr -d '\r')
+          test -n "$digest" || { echo "::error::could not read the published chart digest"; exit 1; }
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - uses: actions/attest-build-provenance@v2
         with:
-          subject-name: ${{ needs.verify.outputs.chart_repo }}/displays
+          subject-name: ${{ needs.verify.outputs.chart_image }}
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
       - uses: actions/upload-artifact@v4
