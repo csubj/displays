@@ -1,0 +1,30 @@
+# HCF install values (mirrors what hcf-infra's HelmChart valuesContent sets).
+apiToken:
+  existingSecret: displays-api
+  key: token
+devices:
+  - name: pixoo-64
+    kind: pixoo
+    address: 10.0.0.61
+    width: 64
+    height: 64
+    timeoutSeconds: 5
+  - name: tc002
+    kind: awtrix
+    address: 10.0.0.62
+    width: 32
+    height: 8
+    timeoutSeconds: 5
+weatherIdle:
+  enabled: true
+  device: pixoo-64
+  latitude: 47.6062
+  longitude: -122.3321
+  intervalMinutes: 15
+  holdMinutes: 5
+ingress:
+  enabled: true
+  className: traefik
+  hosts:
+    - displays.hcf
+    - displays.hcf.haltcatchfire.io

@@ -1,0 +1,44 @@
+{{- if .Values.networkPolicy.enabled }}
+# Egress allowlist: the panels by IP, cluster DNS, and (only with the weather
+# loop on) public HTTPS for Open-Meteo, whose CDN addresses move.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "displays.fullname" . }}-egress
+  labels:
+    {{- include "displays.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "displays.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Egress
+  egress:
+    {{- range .Values.devices }}
+    # {{ .name }} ({{ .kind }})
+    - to:
+        - ipBlock:
+            cidr: {{ .address }}/32
+      ports:
+        - protocol: TCP
+          port: {{ $.Values.networkPolicy.panelPort }}
+    {{- end }}
+    {{- if .Values.weatherIdle.enabled }}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16]
+      ports:
+        - protocol: TCP
+          port: 443
+    {{- end }}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Values.networkPolicy.dnsNamespace }}
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+{{- end }}

@@ -1,0 +1,41 @@
+# Build output and compiled binaries
+/bin/
+/dist/
+/out/
+*.exe
+*.test
+*.out
+*.prof
+*.coverprofile
+
+# Local run artifacts (rendered manifests, generated payloads, scratch GIFs)
+/tmp/
+*.tgz
+*.log
+
+# Python bytecode and virtualenvs (tools/pixelframes)
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Local configuration and secrets (config.example.json stays tracked)
+config.local.json
+*.local.json
+.env
+.env.*
+
+# Agent worktrees and scaffolding
+.worktrees/
+.pi/
+
+# Planning artifacts (OpenSpec)
+openspec/
+
+# OS and editor noise
+.DS_Store
+._*
+Thumbs.db
+.idea/
+*.swp
+*~

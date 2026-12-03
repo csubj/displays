@@ -1,0 +1,7 @@
+displayd is running as {{ include "displays.fullname" . }} in {{ .Release.Namespace }}.
+
+In-cluster API: http://{{ include "displays.fullname" . }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.port }}
+  curl .../v1/devices
+{{- if .Values.weatherIdle.enabled }}
+Weather idle loop: {{ .Values.weatherIdle.device }} every {{ .Values.weatherIdle.intervalMinutes }}m
+{{- end }}

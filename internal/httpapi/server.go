@@ -1,0 +1,393 @@
+// Package httpapi exposes the control API that other house services call to
+// put something on a panel.
+//
+// Every route is namespaced under /v1 and addresses a device by the name in
+// the config file, never by IP: the panel addresses are an implementation
+// detail that changes when a DHCP reservation moves.
+package httpapi
+
+import (
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"strings"
+
+	"github.com/csubj/displays/internal/device"
+)
+
+const maxBodyBytes = 4 << 20 // 4 MiB: room for a few 64x64 RGB24 frames
+
+type Server struct {
+	devices map[string]device.Device
+	token   string
+	log     *slog.Logger
+
+	// OnWrite, when set, is called with the device name after every
+	// successful write (text, clear, frames, gif). The idle loop uses it to
+	// stay off a panel that something else is using.
+	OnWrite func(device string)
+}
+
+func (s *Server) noteWrite(name string) {
+	if s.OnWrite != nil {
+		s.OnWrite(name)
+	}
+}
+
+// New builds the API handler. token may be empty to disable auth.
+func New(devices map[string]device.Device, token string, log *slog.Logger) *Server {
+	if log == nil {
+		log = slog.Default()
+	}
+	return &Server{devices: devices, token: token, log: log}
+}
+
+// Handler returns the routed http.Handler.
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", s.handleHealth)
+	mux.HandleFunc("GET /v1/devices", s.handleList)
+	mux.HandleFunc("GET /v1/devices/{name}", s.handleProbe)
+	mux.HandleFunc("POST /v1/devices/{name}/text", s.handleText)
+	mux.HandleFunc("POST /v1/devices/{name}/clear", s.handleClear)
+	mux.HandleFunc("POST /v1/devices/{name}/brightness", s.handleBrightness)
+	mux.HandleFunc("POST /v1/devices/{name}/frames", s.handleFrames)
+	mux.HandleFunc("POST /v1/devices/{name}/gif", s.handleGIF)
+	return s.withAuth(s.withLogging(mux))
+}
+
+// --- middleware ---
+
+func (s *Server) withAuth(next http.Handler) http.Handler {
+	if s.token == "" {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		got, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !ok || subtle.ConstantTimeCompare([]byte(got), []byte(s.token)) != 1 {
+			writeError(w, http.StatusUnauthorized, "missing or invalid bearer token")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) withLogging(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		next.ServeHTTP(rec, r)
+		s.log.Info("request",
+			"method", r.Method,
+			"path", r.URL.Path,
+			"status", rec.status,
+			"remote", r.RemoteAddr,
+		)
+	})
+}
+
+type statusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (r *statusRecorder) WriteHeader(code int) {
+	r.status = code
+	r.ResponseWriter.WriteHeader(code)
+}
+
+// --- handlers ---
+
+func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+type deviceInfo struct {
+	Name   string      `json:"name"`
+	Kind   device.Kind `json:"kind"`
+	Online bool        `json:"online"`
+	Error  string      `json:"error,omitempty"`
+}
+
+func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
+	probe := r.URL.Query().Get("probe") == "1"
+	out := make([]deviceInfo, 0, len(s.devices))
+	for name, d := range s.devices {
+		info := deviceInfo{Name: name, Kind: d.Kind(), Online: true}
+		if probe {
+			if err := d.Probe(r.Context()); err != nil {
+				info.Online = false
+				info.Error = err.Error()
+			}
+		}
+		out = append(out, info)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"devices": out})
+}
+
+func (s *Server) handleProbe(w http.ResponseWriter, r *http.Request) {
+	d, ok := s.lookup(w, r)
+	if !ok {
+		return
+	}
+	if err := d.Probe(r.Context()); err != nil {
+		s.writeDeviceError(w, d.Name(), err)
+		return
+	}
+	writeJSON(w, http.StatusOK, deviceInfo{Name: d.Name(), Kind: d.Kind(), Online: true})
+}
+
+type textRequest struct {
+	Text            string       `json:"text"`
+	Color           string       `json:"color"`
+	Font            int          `json:"font"`
+	Speed           int          `json:"speed"`
+	Align           device.Align `json:"align"`
+	Scroll          bool         `json:"scroll"`
+	DurationSeconds int          `json:"duration_seconds"`
+	Repeat          int          `json:"repeat"`
+	Stack           bool         `json:"stack"`
+	Wakeup          bool         `json:"wakeup"`
+	Icon            string       `json:"icon"`
+}
+
+// maxTextRunes keeps a single message inside both panels' comfort zone; the
+// Pixoo truncates around this length and Awtrix queues the rest as extra
+// scroll cycles.
+const maxTextRunes = 512
+
+func (s *Server) handleText(w http.ResponseWriter, r *http.Request) {
+	d, ok := s.lookup(w, r)
+	if !ok {
+		return
+	}
+	var req textRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	if strings.TrimSpace(req.Text) == "" {
+		writeError(w, http.StatusBadRequest, "text is required (use /clear to blank the panel)")
+		return
+	}
+	if len([]rune(req.Text)) > maxTextRunes {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("text exceeds %d characters", maxTextRunes))
+		return
+	}
+	if req.Speed < 0 || req.Speed > 200 {
+		writeError(w, http.StatusBadRequest, "speed must be 0-200 (percent of the panel's default scroll speed)")
+		return
+	}
+	switch req.Align {
+	case "", device.AlignLeft, device.AlignCenter, device.AlignRight:
+	default:
+		writeError(w, http.StatusBadRequest, "align must be left, center or right")
+		return
+	}
+
+	t := device.Text{
+		Text:            req.Text,
+		Color:           req.Color,
+		Font:            req.Font,
+		Speed:           req.Speed,
+		Align:           req.Align,
+		Scroll:          req.Scroll,
+		DurationSeconds: req.DurationSeconds,
+		Repeat:          req.Repeat,
+		Stack:           req.Stack,
+		Wakeup:          req.Wakeup,
+		Icon:            req.Icon,
+	}
+	if err := d.SendText(r.Context(), t); err != nil {
+		s.writeDeviceError(w, d.Name(), err)
+		return
+	}
+	s.noteWrite(d.Name())
+	writeJSON(w, http.StatusOK, map[string]any{"device": d.Name(), "status": "displayed"})
+}
+
+func (s *Server) handleClear(w http.ResponseWriter, r *http.Request) {
+	d, ok := s.lookup(w, r)
+	if !ok {
+		return
+	}
+	if err := d.Clear(r.Context()); err != nil {
+		s.writeDeviceError(w, d.Name(), err)
+		return
+	}
+	s.noteWrite(d.Name())
+	writeJSON(w, http.StatusOK, map[string]any{"device": d.Name(), "status": "cleared"})
+}
+
+type brightnessRequest struct {
+	Percent *int `json:"percent"`
+}
+
+func (s *Server) handleBrightness(w http.ResponseWriter, r *http.Request) {
+	d, ok := s.lookup(w, r)
+	if !ok {
+		return
+	}
+	var req brightnessRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	if req.Percent == nil || *req.Percent < 0 || *req.Percent > 100 {
+		writeError(w, http.StatusBadRequest, "percent is required and must be 0-100")
+		return
+	}
+	if err := d.SetBrightness(r.Context(), *req.Percent); err != nil {
+		s.writeDeviceError(w, d.Name(), err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"device": d.Name(), "percent": *req.Percent})
+}
+
+type framesRequest struct {
+	// Frames are base64 raw RGB24 pixel buffers, one per frame, each
+	// Width*Height*3 bytes.
+	Frames []string `json:"frames"`
+	// FrameDelayMS is the per-frame delay; 0 means the driver default.
+	FrameDelayMS int `json:"frame_delay_ms"`
+}
+
+func (s *Server) handleFrames(w http.ResponseWriter, r *http.Request) {
+	d, ok := s.lookup(w, r)
+	if !ok {
+		return
+	}
+	framer, ok := d.(device.Framer)
+	if !ok {
+		writeError(w, http.StatusNotImplemented, fmt.Sprintf("device %q does not support frame upload", d.Name()))
+		return
+	}
+	var req framesRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	if len(req.Frames) == 0 {
+		writeError(w, http.StatusBadRequest, "frames must not be empty")
+		return
+	}
+	width, height := framer.Size()
+	maxFrames := framer.MaxFrames()
+	if len(req.Frames) > maxFrames {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("at most %d frames per request for this panel", maxFrames))
+		return
+	}
+	frameBytes := width * height * 3
+
+	frames := make([]device.Frame, 0, len(req.Frames))
+	for i, b64 := range req.Frames {
+		raw, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("frame %d is not valid base64: %v", i, err))
+			return
+		}
+		if len(raw) != frameBytes {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf(
+				"frame %d has %d bytes, want %d (raw RGB24 for a %dx%d panel)",
+				i, len(raw), frameBytes, width, height))
+			return
+		}
+		frames = append(frames, device.Frame{Width: width, Height: height, Pixels: raw})
+	}
+	if err := framer.SendFrames(r.Context(), frames, req.FrameDelayMS); err != nil {
+		s.writeDeviceError(w, d.Name(), err)
+		return
+	}
+	s.noteWrite(d.Name())
+	writeJSON(w, http.StatusOK, map[string]any{"device": d.Name(), "frames": len(frames)})
+}
+
+type gifRequest struct {
+	// URL is where the panel fetches the GIF. It must be absolute and on a host
+	// the panel can reach: the panel does the download, not this service.
+	URL string `json:"url"`
+}
+
+// handleGIF plays an animation by reference. The panel downloads and loops the
+// file itself, so there is no frame ceiling and no upload latency — but the
+// acknowledgement arrives before the download, so a 200 here does not prove
+// the GIF is on screen. Serve the file from a host whose access log you can
+// read if you need that proof.
+func (s *Server) handleGIF(w http.ResponseWriter, r *http.Request) {
+	d, ok := s.lookup(w, r)
+	if !ok {
+		return
+	}
+	player, ok := d.(device.GIFPlayer)
+	if !ok {
+		writeError(w, http.StatusNotImplemented, fmt.Sprintf("device %q cannot play a GIF by URL", d.Name()))
+		return
+	}
+	var req gifRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	raw := strings.TrimSpace(req.URL)
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		writeError(w, http.StatusBadRequest, "url is required and must be an absolute http(s) URL the panel can reach")
+		return
+	}
+	if err := player.PlayGIF(r.Context(), device.GIF{URL: raw}); err != nil {
+		s.writeDeviceError(w, d.Name(), err)
+		return
+	}
+	s.noteWrite(d.Name())
+	writeJSON(w, http.StatusOK, map[string]any{"device": d.Name(), "status": "playing", "url": raw})
+}
+
+// --- helpers ---
+
+func (s *Server) lookup(w http.ResponseWriter, r *http.Request) (device.Device, bool) {
+	name := r.PathValue("name")
+	d, ok := s.devices[name]
+	if !ok {
+		writeError(w, http.StatusNotFound, fmt.Sprintf("unknown device %q", name))
+		return nil, false
+	}
+	return d, true
+}
+
+func (s *Server) writeDeviceError(w http.ResponseWriter, name string, err error) {
+	switch {
+	case errors.Is(err, device.ErrDeviceOffline):
+		s.log.Warn("device offline", "device", name, "error", err)
+		writeError(w, http.StatusServiceUnavailable, err.Error())
+	case errors.Is(err, device.ErrUnsupported):
+		writeError(w, http.StatusNotImplemented, err.Error())
+	default:
+		s.log.Error("device write failed", "device", name, "error", err)
+		writeError(w, http.StatusBadGateway, err.Error())
+	}
+}
+
+func decode(w http.ResponseWriter, r *http.Request, v any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
+		return false
+	}
+	return true
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}

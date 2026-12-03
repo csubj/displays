@@ -1,0 +1,86 @@
+{{- /*
+Fixed, not values: one replica + Recreate (two pods would interleave writes on
+a single-client panel), the non-root/read-only security contexts, and keeping
+off the memory-tight GPU nodes.
+*/ -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "displays.fullname" . }}
+  labels:
+    {{- include "displays.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "displays.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "displays.labels" . | nindent 8 }}
+      annotations:
+        checksum/config: {{ include "displays.config" . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: nvidia.com/gpu.present
+                    operator: DoesNotExist
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: displayd
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["-config", "/etc/displays/config.json"]
+          ports:
+            - name: http
+              containerPort: 8080
+          {{- with .Values.apiToken }}
+          {{- if .existingSecret }}
+          env:
+            - name: DISPLAYS_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .existingSecret }}
+                  key: {{ .key }}
+                  optional: true
+          {{- end }}
+          {{- end }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 30
+          volumeMounts:
+            - name: config
+              mountPath: /etc/displays
+              readOnly: true
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "displays.fullname" . }}-config

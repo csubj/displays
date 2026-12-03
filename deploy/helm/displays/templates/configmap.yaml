@@ -1,0 +1,10 @@
+{{- include "displays.validate" . -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "displays.fullname" . }}-config
+  labels:
+    {{- include "displays.labels" . | nindent 4 }}
+data:
+  config.json: |
+    {{- include "displays.config" . | nindent 4 }}

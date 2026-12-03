@@ -1,0 +1,63 @@
+# Values for the displays chart. Environment facts (panel addresses,
+# location, hostnames, secret names) belong in the installer's values, e.g.
+# hcf-infra's HelmChart valuesContent; see examples/hcf-values.yaml.
+
+image:
+  repository: ghcr.io/csubj/displays
+  # Defaults to the chart appVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+# The API token is read from an existing Secret (never rendered by this
+# chart). The reference is optional: with no Secret the API runs without auth.
+apiToken:
+  existingSecret: displays-api
+  key: token
+
+# Panels displayd manages. Addresses are LAN IPs on DHCP reservations; the
+# NetworkPolicy allows egress to exactly these addresses.
+devices: []
+#  - name: pixoo-64
+#    kind: pixoo        # pixoo | awtrix
+#    address: 10.0.0.61
+#    width: 64
+#    height: 64
+#    timeoutSeconds: 5
+
+# Weather-matched seattle-ferry loop shown on one panel while it is idle.
+weatherIdle:
+  enabled: false
+  device: ""
+  latitude: 0
+  longitude: 0
+  intervalMinutes: 15
+  holdMinutes: 5
+
+service:
+  port: 80
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts: []
+  #  - displays.example
+  tls: []
+  #  - secretName: displays-tls
+  #    hosts: [displays.example]
+
+networkPolicy:
+  enabled: true
+  # Port the panels' local APIs listen on.
+  panelPort: 80
+  # Namespace that runs cluster DNS.
+  dnsNamespace: kube-system
+
+resources:
+  requests:
+    cpu: 10m
+    memory: 24Mi
+  limits:
+    memory: 64Mi
+
+podAnnotations: {}
