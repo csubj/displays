@@ -164,15 +164,18 @@ jobs:
           version: ${{ env.HELM_VERSION }}
       - name: package (reproducible)
         run: |
-          # A re-run of the same tag must produce byte-identical archives, or
-          # helm push fails with "already exists" against the published version.
-          epoch=$(git log -1 --format=%ct)
+          # A re-run of the same tag must produce byte-identical archives, so the
+          # packaged bytes depend on the chart content only: helm records file
+          # mtimes, so pin them to a fixed epoch instead of the commit time.
+          # (1980-01-01 is the reproducible-builds timestamp floor.)
+          epoch=315532800
           find "$CHART_DIR" -type f -exec touch -d "@$epoch" {} +
           helm package "$CHART_DIR" --destination dist
       - name: push
         id: push
         run: |
           set -o pipefail
+          CHART_IMAGE="${{ needs.verify.outputs.chart_image }}"
           echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
           tgz="dist/displays-${{ needs.verify.outputs.version }}.tgz"
           if out=$(helm push "$tgz" "${{ needs.verify.outputs.chart_repo }}" 2>&1); then
@@ -189,10 +192,18 @@ jobs:
           digest=$(curl -sSI \
             -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
             -H "Accept: application/vnd.oci.image.manifest.v1+json" \
-            "https://ghcr.io/v2/${{ needs.verify.outputs.chart_image }}/manifests/${{ needs.verify.outputs.version }}" \
+            "https://ghcr.io/v2/${CHART_IMAGE#ghcr.io/}/manifests/${{ needs.verify.outputs.version }}" \
             | awk 'tolower($1)=="docker-content-digest:"{print $2}' | tr -d '\r')
           test -n "$digest" || { echo "::error::could not read the published chart digest"; exit 1; }
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      # attest-build-provenance pushes the attestation through the Docker
+      # credential store, so it needs a docker login; `helm registry login`
+      # alone leaves it with "No credentials found for registry ghcr.io".
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
       - uses: actions/attest-build-provenance@v2
         with:
           subject-name: ${{ needs.verify.outputs.chart_image }}
