@@ -1,6 +1,6 @@
 {
   "set": "seattle-ferry",
-  "description": "WSF ferry crossing Elliott Bay, one loop per weather condition and time of day",
+  "description": "WSF ferry crossing Elliott Bay, one loop per weather condition and time of day; manual conditions are shown only when triggered",
   "width": 64,
   "height": 64,
   "frames": 40,
@@ -128,6 +128,86 @@
       "variants": {
         "day": "windy-day.gif",
         "night": "windy-night.gif"
+      }
+    },
+    {
+      "name": "meteors",
+      "label": "Meteor shower",
+      "wmo_codes": [],
+      "manual": true,
+      "variants": {
+        "day": "meteors-day.gif",
+        "night": "meteors-night.gif"
+      }
+    },
+    {
+      "name": "lake-of-fire",
+      "label": "Lake of fire",
+      "wmo_codes": [],
+      "manual": true,
+      "variants": {
+        "day": "lake-of-fire-day.gif",
+        "night": "lake-of-fire-night.gif"
+      }
+    },
+    {
+      "name": "ufo-attack",
+      "label": "UFO attack",
+      "wmo_codes": [],
+      "manual": true,
+      "variants": {
+        "day": "ufo-attack-day.gif",
+        "night": "ufo-attack-night.gif"
+      }
+    },
+    {
+      "name": "kraken",
+      "label": "Kraken",
+      "wmo_codes": [],
+      "manual": true,
+      "variants": {
+        "day": "kraken-day.gif",
+        "night": "kraken-night.gif"
+      }
+    },
+    {
+      "name": "rubber-duck",
+      "label": "Giant rubber duck",
+      "wmo_codes": [],
+      "manual": true,
+      "variants": {
+        "day": "rubber-duck-day.gif",
+        "night": "rubber-duck-night.gif"
+      }
+    },
+    {
+      "name": "rainier-eruption",
+      "label": "Rainier erupts",
+      "wmo_codes": [],
+      "manual": true,
+      "variants": {
+        "day": "rainier-eruption-day.gif",
+        "night": "rainier-eruption-night.gif"
+      }
+    },
+    {
+      "name": "ghost-ferry",
+      "label": "Ghost ferry",
+      "wmo_codes": [],
+      "manual": true,
+      "variants": {
+        "day": "ghost-ferry-day.gif",
+        "night": "ghost-ferry-night.gif"
+      }
+    },
+    {
+      "name": "frog-rain",
+      "label": "Raining frogs",
+      "wmo_codes": [],
+      "manual": true,
+      "variants": {
+        "day": "frog-rain-day.gif",
+        "night": "frog-rain-night.gif"
       }
     }
   ]

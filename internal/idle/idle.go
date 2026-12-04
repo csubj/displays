@@ -7,11 +7,28 @@
 // re-uploads when the chosen loop changed or something else drew over it. A
 // Pixoo frame upload takes ~9s, so re-sending an unchanged loop would just
 // blank the panel for no reason.
+//
+// A special condition (meteors, ufo-attack, ...) can be triggered explicitly
+// with Trigger. It replaces the forecast condition until it expires or is
+// cancelled, but still follows day and night: the variant is picked from the
+// current is_day reading on every tick, so a UFO attack that runs past sunset
+// switches to its night loop.
+//
+// Day and night come from the actual sunrise and sunset at the configured
+// location (Open-Meteo daily sun times). Run also wakes at each sunrise and
+// sunset, so the panel flips within seconds of it rather than at the next
+// interval tick.
+//
+// With SpecialChance > 0, each scheduled tick (not the sunrise/sunset wake-ups)
+// has that probability of starting a random special for SpecialDuration.
 package idle
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"sync"
 	"time"
 
@@ -19,6 +36,15 @@ import (
 	"github.com/csubj/displays/internal/device"
 	"github.com/csubj/displays/internal/weather"
 )
+
+// DefaultSpecialDuration applies when Trigger is called with d <= 0.
+const DefaultSpecialDuration = 30 * time.Minute
+
+// MaxSpecialDuration bounds a trigger so a forgotten one cannot pin the panel.
+const MaxSpecialDuration = 24 * time.Hour
+
+// ErrUnknownCondition is returned by Trigger for a name the set lacks.
+var ErrUnknownCondition = errors.New("idle: unknown condition")
 
 // WeatherSource is the slice of weather.Client the loop needs.
 type WeatherSource interface {
@@ -36,9 +62,41 @@ type Loop struct {
 	Log      *slog.Logger
 	Now      func() time.Time
 
-	mu        sync.Mutex
-	lastOther time.Time // last non-idle write to the device
-	showing   string    // "<condition>-<tod>" currently on the panel, "" if displaced
+	// SpecialChance is the probability (0..1) that a scheduled tick starts a
+	// random special. 0 disables it.
+	SpecialChance float64
+	// SpecialDuration is how long a randomly started special stays up.
+	// Default DefaultSpecialDuration.
+	SpecialDuration time.Duration
+	// Rand returns a float in [0,1); default math/rand/v2.Float64. For tests.
+	Rand func() float64
+
+	// paint serialises Tick, Trigger and Cancel so two uploads never overlap.
+	paint sync.Mutex
+
+	mu         sync.Mutex
+	lastOther  time.Time // last non-idle write to the device
+	showing    string    // "<condition>-<tod>" currently on the panel, "" if displaced
+	special    string    // triggered condition, "" for none
+	specialEnd time.Time
+	random     bool             // the active special was rolled, not requested
+	reading    *weather.Current // last good weather reading (sun times, is_day)
+}
+
+// Status is the loop's current state, for the API.
+type Status struct {
+	Device       string     `json:"device"`
+	Showing      string     `json:"showing,omitempty"`
+	Special      string     `json:"special,omitempty"`
+	SpecialUntil *time.Time `json:"special_until,omitempty"`
+	// SpecialRandom is true when the active special came from the random roll.
+	SpecialRandom bool `json:"special_random,omitempty"`
+	// Daylight is "day" or "night" now; NextSunEvent is the next sunrise or
+	// sunset the loop will wake for.
+	Daylight     string     `json:"daylight,omitempty"`
+	NextSunEvent *time.Time `json:"next_sun_event,omitempty"`
+	HeldUntil    *time.Time `json:"held_until,omitempty"`
+	Specials     []string   `json:"specials"`
 }
 
 // NoteWrite records that something other than the loop wrote to a device.
@@ -60,56 +118,195 @@ func (l *Loop) now() time.Time {
 	return time.Now()
 }
 
-// Run ticks immediately and then every Interval until ctx ends.
+// sunWakeSlack is how long after a sunrise/sunset the loop wakes, so the
+// clock comparison is unambiguously on the new side.
+const sunWakeSlack = 5 * time.Second
+
+// Run ticks immediately and then every Interval until ctx ends. Between
+// ticks it also wakes at the next sunrise or sunset to switch day/night.
 func (l *Loop) Run(ctx context.Context) {
-	t := time.NewTicker(l.Interval)
-	defer t.Stop()
+	next := l.now()
+	timer := time.NewTimer(0)
+	defer timer.Stop()
 	for {
-		l.Tick(ctx)
 		select {
 		case <-ctx.Done():
 			return
-		case <-t.C:
+		case <-timer.C:
 		}
+		now := l.now()
+		if !now.Before(next) {
+			l.Tick(ctx)
+			next = l.now().Add(l.Interval)
+		} else {
+			l.SunTick(ctx)
+		}
+		wake := next
+		if sun, ok := l.nextSunEvent(l.now()); ok && sun.Add(sunWakeSlack).Before(wake) {
+			wake = sun.Add(sunWakeSlack)
+		}
+		timer.Reset(max(time.Until(wake), time.Second))
 	}
 }
 
-// Tick performs one refresh. It returns the variant shown, or "" if skipped.
+func (l *Loop) nextSunEvent(at time.Time) (time.Time, bool) {
+	l.mu.Lock()
+	r := l.reading
+	l.mu.Unlock()
+	if r == nil {
+		return time.Time{}, false
+	}
+	return r.NextTransition(at)
+}
+
+// SunTick is the sunrise/sunset wake-up: a refresh that only uploads if the
+// day/night variant changed, and never rolls a random special.
+func (l *Loop) SunTick(ctx context.Context) string {
+	return l.tick(ctx, false)
+}
+
+// Tick performs one scheduled refresh, including the random-special roll.
+// It returns the variant shown, or "" if skipped.
 func (l *Loop) Tick(ctx context.Context) string {
+	return l.tick(ctx, true)
+}
+
+func (l *Loop) tick(ctx context.Context, roll bool) string {
+	l.paint.Lock()
+	defer l.paint.Unlock()
 	l.mu.Lock()
 	held := !l.lastOther.IsZero() && l.now().Sub(l.lastOther) < l.Hold
-	showing := l.showing
 	l.mu.Unlock()
 	if held {
 		l.Log.Info("idle: panel in use, skipping", "device", l.Device)
 		return ""
 	}
-
-	w, err := l.Weather.Current(ctx)
+	if roll {
+		l.rollSpecial()
+	}
+	key, err := l.refresh(ctx, false)
 	if err != nil {
-		l.Log.Warn("idle: weather fetch failed", "device", l.Device, "error", err)
+		l.Log.Warn("idle: refresh failed", "device", l.Device, "error", err)
 		return ""
 	}
-	cond := l.Set.Choose(w.WMOCode, w.WindKPH)
-	tod := animset.Night
-	if w.IsDay {
-		tod = animset.Day
+	return key
+}
+
+// Trigger shows a condition (normally a manual special such as "ufo-attack")
+// now, for d (DefaultSpecialDuration when d <= 0, capped at
+// MaxSpecialDuration). It overrides the hold left by an earlier API write:
+// asking for it is the newest write. Ticks keep the condition, switching
+// between its day and night variants, until it expires; then the forecast
+// condition returns.
+func (l *Loop) Trigger(ctx context.Context, condition string, d time.Duration) (string, time.Time, error) {
+	if !l.Set.Has(condition) {
+		return "", time.Time{}, fmt.Errorf("%w %q (specials: %v)", ErrUnknownCondition, condition, l.Set.Manual())
+	}
+	if d <= 0 {
+		d = DefaultSpecialDuration
+	}
+	if d > MaxSpecialDuration {
+		d = MaxSpecialDuration
+	}
+	l.paint.Lock()
+	defer l.paint.Unlock()
+	l.mu.Lock()
+	l.special = condition
+	l.specialEnd = l.now().Add(d)
+	l.random = false
+	l.lastOther = time.Time{}
+	end := l.specialEnd
+	l.mu.Unlock()
+	key, err := l.refresh(ctx, true)
+	if err != nil {
+		return "", end, err
+	}
+	l.Log.Info("idle: special triggered", "device", l.Device, "condition", condition, "until", end)
+	return key, end, nil
+}
+
+// Cancel ends a triggered special and repaints the forecast condition now.
+func (l *Loop) Cancel(ctx context.Context) (string, error) {
+	l.paint.Lock()
+	defer l.paint.Unlock()
+	l.mu.Lock()
+	l.special = ""
+	l.lastOther = time.Time{}
+	l.mu.Unlock()
+	return l.refresh(ctx, true)
+}
+
+// Status reports what the loop is doing.
+func (l *Loop) Status() Status {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	st := Status{Device: l.Device, Showing: l.showing, Specials: l.Set.Manual()}
+	now := l.now()
+	if l.special != "" && now.Before(l.specialEnd) {
+		st.Special = l.special
+		end := l.specialEnd
+		st.SpecialUntil = &end
+		st.SpecialRandom = l.random
+	}
+	st.Daylight = string(l.timeOfDayLocked(now))
+	if l.reading != nil {
+		if t, ok := l.reading.NextTransition(now); ok {
+			st.NextSunEvent = &t
+		}
+	}
+	if !l.lastOther.IsZero() && now.Sub(l.lastOther) < l.Hold {
+		h := l.lastOther.Add(l.Hold)
+		st.HeldUntil = &h
+	}
+	return st
+}
+
+// refresh picks the condition and time of day and uploads it when it differs
+// from what the panel shows (or always, with force). Callers hold l.paint.
+func (l *Loop) refresh(ctx context.Context, force bool) (string, error) {
+	l.mu.Lock()
+	special := l.special
+	if special != "" && !l.now().Before(l.specialEnd) {
+		l.Log.Info("idle: special expired", "device", l.Device, "condition", special)
+		l.special, special = "", ""
+	}
+	l.mu.Unlock()
+
+	w, werr := l.Weather.Current(ctx)
+	l.mu.Lock()
+	if werr == nil {
+		l.reading = &w
+	}
+	tod := l.timeOfDayLocked(l.now())
+	l.mu.Unlock()
+
+	var cond string
+	switch {
+	case special != "":
+		cond = special
+	case werr != nil:
+		// No forecast: keep what is showing rather than guess.
+		return "", fmt.Errorf("weather: %w", werr)
+	default:
+		cond = l.Set.Choose(w.WMOCode, w.WindKPH)
 	}
 	key := cond + "-" + string(tod)
-	if key == showing {
-		return key
+
+	l.mu.Lock()
+	showing := l.showing
+	l.mu.Unlock()
+	if key == showing && !force {
+		return key, nil
 	}
 	frames, delay, err := l.Set.Frames(cond, tod)
 	if err != nil {
-		l.Log.Error("idle: load animation", "device", l.Device, "variant", key, "error", err)
-		return ""
+		return "", fmt.Errorf("load %s: %w", key, err)
 	}
 	if max := l.Framer.MaxFrames(); max > 0 && len(frames) > max {
 		frames = frames[:max]
 	}
 	if err := l.Framer.SendFrames(ctx, frames, delay); err != nil {
-		l.Log.Warn("idle: upload failed", "device", l.Device, "variant", key, "error", err)
-		return ""
+		return "", fmt.Errorf("upload %s: %w", key, err)
 	}
 	l.mu.Lock()
 	// A write that landed during the upload wins.
@@ -117,7 +314,62 @@ func (l *Loop) Tick(ctx context.Context) string {
 		l.showing = key
 	}
 	l.mu.Unlock()
-	l.Log.Info("idle: showing weather loop", "device", l.Device, "variant", key,
+	l.Log.Info("idle: showing loop", "device", l.Device, "variant", key, "special", special != "",
 		"wmo", w.WMOCode, "wind_kph", w.WindKPH)
-	return key
+	return key, nil
+}
+
+// rollSpecial starts a random manual condition with probability
+// SpecialChance, unless a special is already active.
+func (l *Loop) rollSpecial() {
+	if l.SpecialChance <= 0 {
+		return
+	}
+	specials := l.Set.Manual()
+	if len(specials) == 0 {
+		return
+	}
+	rnd := l.Rand
+	if rnd == nil {
+		rnd = rand.Float64
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	if l.special != "" && now.Before(l.specialEnd) {
+		return
+	}
+	if rnd() >= l.SpecialChance {
+		return
+	}
+	d := l.SpecialDuration
+	if d <= 0 {
+		d = DefaultSpecialDuration
+	}
+	l.special = specials[int(rnd()*float64(len(specials)))%len(specials)]
+	l.specialEnd = now.Add(d)
+	l.random = true
+	l.Log.Info("idle: random special", "device", l.Device, "condition", l.special, "until", l.specialEnd)
+}
+
+// timeOfDayLocked decides day or night at `at`: the exact sunrise/sunset from
+// the last reading when it covers `at`, else that reading's is_day, else the
+// local clock (07:00-19:00) when the weather API has never answered.
+// Callers hold l.mu.
+func (l *Loop) timeOfDayLocked(at time.Time) animset.TimeOfDay {
+	var day bool
+	switch {
+	case l.reading != nil:
+		var ok bool
+		if day, ok = l.reading.DayAt(at); !ok {
+			day = l.reading.IsDay
+		}
+	default:
+		h := at.Hour()
+		day = h >= 7 && h < 19
+	}
+	if day {
+		return animset.Day
+	}
+	return animset.Night
 }

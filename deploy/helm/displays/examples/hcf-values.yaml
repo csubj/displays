@@ -22,6 +22,8 @@ weatherIdle:
   longitude: -122.3321
   intervalMinutes: 15
   holdMinutes: 5
+  specialChance: 0.005
+  specialMinutes: 30
 ingress:
   enabled: true
   className: traefik

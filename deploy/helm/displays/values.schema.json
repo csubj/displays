@@ -44,7 +44,9 @@
         "latitude": {"type": "number", "minimum": -90, "maximum": 90},
         "longitude": {"type": "number", "minimum": -180, "maximum": 180},
         "intervalMinutes": {"type": "integer", "minimum": 1},
-        "holdMinutes": {"type": "integer", "minimum": 0}
+        "holdMinutes": {"type": "integer", "minimum": 0},
+        "specialChance": {"type": "number", "minimum": 0, "maximum": 1},
+        "specialMinutes": {"type": "integer", "minimum": 1}
       }
     },
     "service": {
