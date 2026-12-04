@@ -36,7 +36,7 @@ workflows:
 
 # Run against a local copy of the example config.
 run:
-	DISPLAYS_CONFIG=config.example.json go run ./cmd/displayd -listen :8080
+	DISPLAYS_CONFIG=config.example.json DISPLAYS_TRANSIT_KEY=$${DISPLAYS_TRANSIT_KEY:-TEST} go run ./cmd/displayd -listen :8080
 
 CHART := deploy/helm/displays
 CHART_VALUES := $(CHART)/examples/hcf-values.yaml
@@ -62,6 +62,8 @@ image:
 animations:
 	python3 tools/pixelframes/weather_set.py \
 		--out assets/animations/seattle-ferry --sheet
+	python3 tools/pixelframes/bus_set.py \
+		--out assets/animations --sheet
 	python3 tools/pixelframes/pixelframes.py --scene seattle-ferry-34 \
 		--out assets/animations --gif seattle-ferry-34.gif --no-payload \
 		--preview 0 --preview-scale 6

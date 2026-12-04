@@ -16,11 +16,15 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/csubj/displays/internal/bussession"
 	"github.com/csubj/displays/internal/device"
 	"github.com/csubj/displays/internal/idle"
+	"github.com/csubj/displays/internal/panel"
+	"github.com/csubj/displays/internal/transit"
 )
 
 const maxBodyBytes = 4 << 20 // 4 MiB: room for a few 64x64 RGB24 frames
@@ -38,6 +42,38 @@ type Server struct {
 	// Idle maps a device name to its idle loop, for the /idle routes. Devices
 	// without a loop answer 404 there.
 	Idle map[string]IdleController
+
+	// Panels maps a device name to its content arbiter. Writes to a device
+	// with an arbiter go through it, so a bus session yields to them.
+	Panels map[string]*panel.Arbiter
+
+	// Bus maps a device name to its bus session manager, for the /bus routes.
+	Bus map[string]BusController
+
+	// Stops finds stops near a coordinate for GET /v1/bus/stops; nil when no
+	// transit client is configured.
+	Stops StopFinder
+}
+
+// BusController is the part of bussession.Manager the API drives.
+type BusController interface {
+	Start(board string, d time.Duration) (time.Time, error)
+	Stop() bool
+	Status() bussession.Status
+}
+
+// StopFinder is the part of transit.Client the stop discovery route needs.
+type StopFinder interface {
+	StopsNear(ctx context.Context, lat, lon float64, radiusM int) ([]transit.Stop, error)
+}
+
+// transient runs a text, frames or gif write through the device's arbiter, if
+// it has one: a bus session is suspended for d (the default when 0).
+func (s *Server) transient(ctx context.Context, name string, d time.Duration, fn func(context.Context) error) error {
+	if a, ok := s.Panels[name]; ok {
+		return a.Transient(ctx, d, fn)
+	}
+	return fn(ctx)
 }
 
 // IdleController is the part of idle.Loop the API drives.
@@ -75,6 +111,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/devices/{name}/idle", s.handleIdleStatus)
 	mux.HandleFunc("POST /v1/devices/{name}/idle/special", s.handleIdleTrigger)
 	mux.HandleFunc("DELETE /v1/devices/{name}/idle/special", s.handleIdleCancel)
+	mux.HandleFunc("POST /v1/devices/{name}/bus", s.handleBusStart)
+	mux.HandleFunc("GET /v1/devices/{name}/bus", s.handleBusStatus)
+	mux.HandleFunc("DELETE /v1/devices/{name}/bus", s.handleBusStop)
+	mux.HandleFunc("GET /v1/bus/stops", s.handleBusStops)
 	return s.withAuth(s.withLogging(mux))
 }
 
@@ -222,7 +262,8 @@ func (s *Server) handleText(w http.ResponseWriter, r *http.Request) {
 		Wakeup:          req.Wakeup,
 		Icon:            req.Icon,
 	}
-	if err := d.SendText(r.Context(), t); err != nil {
+	hold := time.Duration(req.DurationSeconds) * time.Second
+	if err := s.transient(r.Context(), d.Name(), hold, func(ctx context.Context) error { return d.SendText(ctx, t) }); err != nil {
 		s.writeDeviceError(w, d.Name(), err)
 		return
 	}
@@ -235,7 +276,11 @@ func (s *Server) handleClear(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := d.Clear(r.Context()); err != nil {
+	clear := d.Clear
+	if a, ok := s.Panels[d.Name()]; ok {
+		clear = func(ctx context.Context) error { return a.ClearWrite(ctx, d.Clear) }
+	}
+	if err := clear(r.Context()); err != nil {
 		s.writeDeviceError(w, d.Name(), err)
 		return
 	}
@@ -316,7 +361,9 @@ func (s *Server) handleFrames(w http.ResponseWriter, r *http.Request) {
 		}
 		frames = append(frames, device.Frame{Width: width, Height: height, Pixels: raw})
 	}
-	if err := framer.SendFrames(r.Context(), frames, req.FrameDelayMS); err != nil {
+	if err := s.transient(r.Context(), d.Name(), 0, func(ctx context.Context) error {
+		return framer.SendFrames(ctx, frames, req.FrameDelayMS)
+	}); err != nil {
 		s.writeDeviceError(w, d.Name(), err)
 		return
 	}
@@ -355,7 +402,9 @@ func (s *Server) handleGIF(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "url is required and must be an absolute http(s) URL the panel can reach")
 		return
 	}
-	if err := player.PlayGIF(r.Context(), device.GIF{URL: raw}); err != nil {
+	if err := s.transient(r.Context(), d.Name(), 0, func(ctx context.Context) error {
+		return player.PlayGIF(ctx, device.GIF{URL: raw})
+	}); err != nil {
 		s.writeDeviceError(w, d.Name(), err)
 		return
 	}
@@ -384,7 +433,16 @@ func (s *Server) handleIdleStatus(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	writeJSON(w, http.StatusOK, l.Status())
+	out := struct {
+		idle.Status
+		Session        *panel.SessionInfo `json:"session,omitempty"`
+		TransientUntil *time.Time         `json:"transient_until,omitempty"`
+	}{Status: l.Status()}
+	if a, ok := s.Panels[r.PathValue("name")]; ok {
+		ps := a.Status()
+		out.Session, out.TransientUntil = ps.Session, ps.TransientUntil
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 type idleTriggerRequest struct {
@@ -410,6 +468,10 @@ func (s *Server) handleIdleTrigger(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "condition is required and duration_minutes must be >= 0")
 		return
 	}
+	// A special is an explicit request: it ends a bus session on the panel.
+	if a, ok := s.Panels[r.PathValue("name")]; ok {
+		a.EndSession(false)
+	}
 	key, until, err := l.Trigger(r.Context(), req.Condition, time.Duration(req.DurationMinutes)*time.Minute)
 	if errors.Is(err, idle.ErrUnknownCondition) {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -433,6 +495,111 @@ func (s *Server) handleIdleCancel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"device": r.PathValue("name"), "showing": key})
+}
+
+// --- bus board ---
+
+func (s *Server) busFor(w http.ResponseWriter, r *http.Request) (BusController, bool) {
+	name := r.PathValue("name")
+	if _, ok := s.devices[name]; !ok {
+		writeError(w, http.StatusNotFound, fmt.Sprintf("unknown device %q", name))
+		return nil, false
+	}
+	b, ok := s.Bus[name]
+	if !ok {
+		writeError(w, http.StatusNotFound, fmt.Sprintf("device %q has no bus boards (set bus_boards in the config)", name))
+		return nil, false
+	}
+	return b, true
+}
+
+type busStartRequest struct {
+	// Board names a bus_boards preset bound to this device.
+	Board string `json:"board"`
+	// DurationMinutes the board stays up; 0 means 15, at most 120.
+	DurationMinutes int `json:"duration_minutes"`
+}
+
+// handleBusStart shows a bus board preset for a while. The board takes the
+// panel at once and hands it back to the idle content when it expires.
+func (s *Server) handleBusStart(w http.ResponseWriter, r *http.Request) {
+	b, ok := s.busFor(w, r)
+	if !ok {
+		return
+	}
+	var req busStartRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	if strings.TrimSpace(req.Board) == "" || req.DurationMinutes < 0 {
+		writeError(w, http.StatusBadRequest, "board is required and duration_minutes must be >= 0")
+		return
+	}
+	until, err := b.Start(req.Board, time.Duration(req.DurationMinutes)*time.Minute)
+	if errors.Is(err, bussession.ErrUnknownBoard) {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err != nil {
+		s.writeDeviceError(w, r.PathValue("name"), err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"device": r.PathValue("name"), "board": req.Board, "until": until})
+}
+
+func (s *Server) handleBusStatus(w http.ResponseWriter, r *http.Request) {
+	b, ok := s.busFor(w, r)
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, b.Status())
+}
+
+func (s *Server) handleBusStop(w http.ResponseWriter, r *http.Request) {
+	b, ok := s.busFor(w, r)
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"device": r.PathValue("name"), "stopped": b.Stop()})
+}
+
+// handleBusStops lists stops near a coordinate, for finding the stop ids to
+// put in bus_boards. It is an authoring aid and never runs during a session.
+func (s *Server) handleBusStops(w http.ResponseWriter, r *http.Request) {
+	if s.Stops == nil {
+		writeError(w, http.StatusNotFound, "stop discovery needs a transit key (DISPLAYS_TRANSIT_KEY) and bus_boards")
+		return
+	}
+	q := r.URL.Query()
+	num := func(name string, lo, hi float64) (float64, bool) {
+		v, err := strconv.ParseFloat(q.Get(name), 64)
+		if q.Get(name) == "" || err != nil || v < lo || v > hi {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("%s is required and must be between %v and %v", name, lo, hi))
+			return 0, false
+		}
+		return v, true
+	}
+	lat, ok := num("lat", -90, 90)
+	if !ok {
+		return
+	}
+	lon, ok := num("lon", -180, 180)
+	if !ok {
+		return
+	}
+	radius := 250.0
+	if q.Get("radius") != "" {
+		if radius, ok = num("radius", 1, 2000); !ok {
+			return
+		}
+	}
+	stops, err := s.Stops.StopsNear(r.Context(), lat, lon, int(radius))
+	if err != nil {
+		s.log.Warn("bus stop discovery failed", "error", err)
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"stops": stops})
 }
 
 // --- helpers ---

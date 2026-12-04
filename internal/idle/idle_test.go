@@ -10,6 +10,7 @@ import (
 	"github.com/csubj/displays/assets"
 	"github.com/csubj/displays/internal/animset"
 	"github.com/csubj/displays/internal/device"
+	"github.com/csubj/displays/internal/panel"
 	"github.com/csubj/displays/internal/weather"
 )
 
@@ -211,5 +212,45 @@ func TestRandomSpecial(t *testing.T) {
 	l.SpecialChance = 0
 	if got := l.Tick(ctx); got != "cloudy-day" {
 		t.Fatalf("disabled = %q", got)
+	}
+}
+
+func TestGateSkipsAndRepaint(t *testing.T) {
+	set, err := animset.Load(assets.Animations, assets.SeattleFerry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1_000_000, 0)
+	w := &fakeWeather{cur: weather.Current{WMOCode: 61, IsDay: true}}
+	fr := &fakeFramer{}
+	sessionActive := true
+	l := &Loop{Device: "pixoo-64", Framer: fr, Set: set, Weather: w,
+		Interval: 15 * time.Minute, Hold: 5 * time.Minute,
+		Log: slog.New(slog.NewTextHandler(io.Discard, nil)), Now: func() time.Time { return now },
+		Gate: func(ctx context.Context, up func(context.Context) error) error {
+			if sessionActive {
+				return panel.ErrNotOwner
+			}
+			return up(ctx)
+		}}
+	ctx := context.Background()
+	if got := l.Tick(ctx); got != "" || fr.uploads != 0 {
+		t.Fatalf("tick during a session = %q uploads %d", got, fr.uploads)
+	}
+	if r := l.Reading(); r == nil || r.WMOCode != 61 {
+		t.Fatalf("reading %+v: the loop keeps reading the weather during a session", r)
+	}
+	// The session ends inside a hold left by an earlier write: Repaint still
+	// paints, and keeps an unexpired special.
+	sessionActive = false
+	if _, _, err := l.Trigger(ctx, "ufo-attack", 30*time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	l.NoteWrite("pixoo-64")
+	if err := l.Repaint(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if st := l.Status(); st.Showing != "ufo-attack-day" || fr.uploads != 2 {
+		t.Fatalf("after repaint %+v uploads %d", st, fr.uploads)
 	}
 }

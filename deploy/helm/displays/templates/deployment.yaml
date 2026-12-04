@@ -47,16 +47,25 @@ spec:
           ports:
             - name: http
               containerPort: 8080
-          {{- with .Values.apiToken }}
-          {{- if .existingSecret }}
+          {{- $token := .Values.apiToken.existingSecret }}
+          {{- if or $token .Values.busBoards }}
           env:
+            {{- if $token }}
             - name: DISPLAYS_API_TOKEN
               valueFrom:
                 secretKeyRef:
-                  name: {{ .existingSecret }}
-                  key: {{ .key }}
+                  name: {{ $token }}
+                  key: {{ .Values.apiToken.key }}
                   optional: true
-          {{- end }}
+            {{- end }}
+            {{- if .Values.busBoards }}
+            # Required: displayd refuses to start bus boards without it.
+            - name: DISPLAYS_TRANSIT_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.transit.existingSecret }}
+                  key: {{ .Values.transit.key }}
+            {{- end }}
           {{- end }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}

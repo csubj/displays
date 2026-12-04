@@ -38,6 +38,28 @@ weatherIdle:
   # How long a random special stays up.
   specialMinutes: 30
 
+# OneBusAway client for bus boards. The API key is read from an existing
+# Secret (never rendered by this chart) into DISPLAYS_TRANSIT_KEY; request a
+# key from oba_api_key@soundtransit.org (see the README).
+transit:
+  baseUrl: https://api.pugetsound.onebusaway.org
+  timeoutSeconds: 10
+  existingSecret: displays-transit
+  key: key
+
+# Named bus board presets, shown on request with
+#   POST /v1/devices/<device>/bus {"board": "<name>", "duration_minutes": 15}
+# Find stop ids with GET /v1/bus/stops?lat=..&lon=..&radius=..
+busBoards: []
+#  - name: home
+#    device: pixoo-64
+#    pollSeconds: 30
+#    lookaheadMinutes: 60
+#    stops:
+#      - id: "1_22630"          # 35th Ave SW & SW Elmgrove St, northbound
+#        label: 35th Elmgrove
+#        routes: ["21"]
+
 service:
   port: 80
 

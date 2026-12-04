@@ -20,11 +20,15 @@ import (
 
 	"github.com/csubj/displays/assets"
 	"github.com/csubj/displays/internal/animset"
+	"github.com/csubj/displays/internal/busboard"
+	"github.com/csubj/displays/internal/bussession"
 	"github.com/csubj/displays/internal/config"
 	"github.com/csubj/displays/internal/device"
 	"github.com/csubj/displays/internal/httpapi"
 	"github.com/csubj/displays/internal/idle"
+	"github.com/csubj/displays/internal/panel"
 	"github.com/csubj/displays/internal/registry"
+	"github.com/csubj/displays/internal/transit"
 	"github.com/csubj/displays/internal/weather"
 )
 
@@ -83,6 +87,9 @@ func run() error {
 		api.OnWrite = idleLoop.NoteWrite
 		api.Idle = map[string]httpapi.IdleController{wi.Device: idleLoop}
 	}
+	if err := wireBusBoards(cfg, devices, api, idleLoop, log); err != nil {
+		return err
+	}
 
 	srv := &http.Server{
 		Addr:              listen,
@@ -127,6 +134,63 @@ func run() error {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	return srv.Shutdown(shutdownCtx)
+}
+
+// wireBusBoards gives every panel that has a bus board (and the weather idle
+// panel) a content arbiter, and a bus session manager for its presets.
+func wireBusBoards(cfg *config.File, devices map[string]device.Device, api *httpapi.Server, idleLoop *idle.Loop, log *slog.Logger) error {
+	api.Panels = map[string]*panel.Arbiter{}
+	arbiter := func(name string) *panel.Arbiter {
+		if a, ok := api.Panels[name]; ok {
+			return a
+		}
+		a := &panel.Arbiter{Device: name, Clear: devices[name].Clear, Log: log}
+		if idleLoop != nil && idleLoop.Device == name {
+			a.Idle = idleLoop
+		}
+		api.Panels[name] = a
+		return a
+	}
+	if idleLoop != nil {
+		a := arbiter(idleLoop.Device)
+		idleLoop.Gate = func(ctx context.Context, up func(context.Context) error) error {
+			return a.Paint(ctx, panel.OwnerIdle, up)
+		}
+	}
+	if len(cfg.BusBoards) == 0 {
+		return nil
+	}
+	client := transit.New(cfg.Transit.BaseURL, cfg.TransitKey, time.Duration(cfg.Transit.TimeoutSeconds)*time.Second)
+	api.Stops = client
+	bg, err := busboard.LoadBackgrounds(assets.Animations, map[busboard.Livery]string{
+		busboard.Metro: assets.BusBoard, busboard.RapidRide: assets.BusBoardRapidRide,
+	})
+	if err != nil {
+		return err
+	}
+	api.Bus = map[string]httpapi.BusController{}
+	managers := map[string]*bussession.Manager{}
+	for _, b := range cfg.BusBoards {
+		m, ok := managers[b.Device]
+		if !ok {
+			framer, isFramer := devices[b.Device].(device.Framer)
+			if !isFramer {
+				return fmt.Errorf("config: bus board %q: device %q does not accept frame uploads", b.Name, b.Device)
+			}
+			m = &bussession.Manager{Device: b.Device, Framer: framer, Arbiter: arbiter(b.Device),
+				Transit: client, Backgrounds: bg, Boards: map[string]config.BusBoard{}, Log: log}
+			if idleLoop != nil && idleLoop.Device == b.Device {
+				m.Weather = idleLoop.Reading
+			}
+			managers[b.Device] = m
+			api.Bus[b.Device] = m
+		}
+		m.Boards[b.Name] = b
+	}
+	for name, m := range managers {
+		log.Info("bus boards enabled", "device", name, "boards", m.BoardNames())
+	}
+	return nil
 }
 
 func envOr(key, def string) string {

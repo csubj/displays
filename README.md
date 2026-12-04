@@ -270,12 +270,95 @@ expires. Other API writes still pause it for `hold_minutes`, and it comes back
 afterwards if it hasn't expired. The art lives in
 `tools/pixelframes/scenes/specials.py`; `make animations` regenerates it.
 
+### Bus board
+
+A `bus_boards` preset shows live arrival countdowns for a OneBusAway stop on a
+frame-capable panel, on request, for a set time. The default `home` preset is
+the northbound Route 21 stop at 35th Ave SW & SW Elmgrove St in West Seattle
+(OneBusAway stop `1_22630`):
+
+```json
+"transit":    {"base_url": "https://api.pugetsound.onebusaway.org", "timeout_seconds": 10},
+"bus_boards": [{"name": "home", "device": "pixoo-64", "poll_seconds": 30, "lookahead_minutes": 60,
+                "stops": [{"id": "1_22630", "label": "35th Elmgrove", "routes": ["21"]}]}]
+```
+
+| field | default | notes |
+|---|---|---|
+| `device` | required | must accept frame uploads (the Pixoo) |
+| `poll_seconds` | 30 | 20-300; at most one upstream request per stop per interval |
+| `lookahead_minutes` | 60 | 5-180 |
+| `stops[].id` | required | OneBusAway stop id; find it with `GET /v1/bus/stops` |
+| `stops[].label` | required | shown on the board; letters, digits, space and dash |
+| `stops[].routes` | all | route short names to show (`"21"`, `"C Line"`) |
+
+Any invalid preset stops the service from starting.
+
+**API key.** The key is read from `DISPLAYS_TRANSIT_KEY` and never from the
+config file; startup fails if bus boards are configured without it. To get one:
+
+1. Read Sound Transit's
+   [Transit Data Terms of Use](https://www.soundtransit.org/help-contacts/business-information/open-transit-data-otd).
+2. Email `oba_api_key@soundtransit.org` with the contact's first and last
+   name, an email address (if different from the sender), a statement that you
+   have read and agree to the Transit Data Terms of Use, and a one-line
+   description of the use.
+3. Allow up to 20 business days.
+4. Store it as a Secret: `kubectl create secret generic -n displays displays-transit --from-literal=key=<key>`.
+
+For a local smoke test `make run` uses the shared `TEST` key, which is rate
+limited after a couple of calls.
+
+**Showing a board.** A session takes the panel at once, repaints itself and
+hands the panel back when it expires:
+
+```bash
+curl -sS -X POST $D/v1/devices/pixoo-64/bus -d '{"board":"home","duration_minutes":20}'
+curl -sS $D/v1/devices/pixoo-64/bus          # board, until, last_paint, data_age_seconds,
+                                             # clock_offset_ms, suspended_until, last_error
+curl -sS -X DELETE $D/v1/devices/pixoo-64/bus   # end now; the weather loop repaints
+curl -sS "$D/v1/bus/stops?lat=47.5302&lon=-122.3767&radius=150"   # find stop ids
+```
+
+`duration_minutes` defaults to 15 and is capped at 120. Starting a board on a
+panel that already shows one replaces it. Sessions are not kept across a
+restart.
+
+**What the board shows.** Each route gets a coloured pill and its next two
+arrivals in whole minutes. Countdowns are worked out for the moment the frame
+lands and rounded down, so the board never promises more time than there is.
+The soonest bus is exact; lower rows may read up to a minute low. Under a
+minute reads `DUE` in amber. A countdown drawn in dim grey is unconfirmed:
+there is no real-time prediction, the bus has not reported for more than 180 s,
+or no poll has succeeded for 180 s. The strip above the board shows a green
+Metro coach, or a red RapidRide coach when the soonest route is a lettered
+line, under the weather the idle loop last read.
+
+**Repaints and upload cost.** Each repaint uploads 20 frames, which takes
+about 4.6 s. During that time the panel is not showing the board. Regular
+repaints are therefore at least 60 s apart and are timed to land just after
+the soonest countdown ticks down. A bus arriving or becoming due, a switch to
+or from "no buses", and fresh data that moves the soonest bus earlier all
+repaint at once. When OneBusAway is unreachable or rate limited, the board
+keeps counting down from the times it has, and `last_error` says why.
+
+**Who owns the panel.** The order is: a `text`/`frames`/`gif` write, then a
+bus session, then the weather idle loop.
+
+- A write during a session suspends the session for the write's
+  `duration_seconds`, or 60 s otherwise. The board then repaints by itself.
+- `clear` ends the session.
+- Triggering a weather special ends the session.
+- When a session ends, the weather loop repaints at once and resumes an
+  unexpired special. Without a weather loop, the panel is cleared.
+- `GET .../idle` also reports `session` and `transient_until`.
+
 ## Local development
 
 ```bash
 make lint          # gofmt, vet, staticcheck, govulncheck, actionlint
 go test ./...
-DISPLAYS_CONFIG=config.example.json go run ./cmd/displayd -listen :8080
+make run           # example config, with the shared OneBusAway TEST key
 curl -sS localhost:8080/v1/devices?probe=1
 ```
 
@@ -380,6 +463,11 @@ assets/                embedded animation sets (manifest + GIFs per set)
 internal/animset/      manifest loader: weather reading -> GIF / frames
 internal/idle/         weather idle loop
 internal/weather/      Open-Meteo client
+internal/transit/      OneBusAway client (cache, 429 cooldown)
+internal/busboard/     arrival selection, countdowns, repaint planner, board rendering
+internal/bussession/   timed bus board sessions
+internal/panel/        per-panel content owner (write > bus session > idle)
+internal/render/       RGB24 canvas and bitmap fonts
 docs/devices/          per-panel setup and behaviour notes
 docs/networking.md     cluster-to-panel path (ingress, NetworkPolicy, TLS)
 ```

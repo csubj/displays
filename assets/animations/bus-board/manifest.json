@@ -1,0 +1,92 @@
+{
+  "set": "bus-board",
+  "description": "Bus board backdrops: a green Metro coach at the curb, the skyline and the weather in rows 0..17; rows 18..63 are a static panel for the arrival rows",
+  "width": 64,
+  "height": 64,
+  "frames": 20,
+  "frame_delay_ms": 150,
+  "board_top": 18,
+  "default_condition": "cloudy",
+  "windy_kph": 0,
+  "windy_overrides": [],
+  "conditions": [
+    {
+      "name": "clear",
+      "label": "Clear",
+      "wmo_codes": [
+        0,
+        1,
+        2
+      ],
+      "variants": {
+        "day": "clear-day.gif",
+        "night": "clear-night.gif"
+      }
+    },
+    {
+      "name": "cloudy",
+      "label": "Cloudy",
+      "wmo_codes": [
+        3
+      ],
+      "variants": {
+        "day": "cloudy-day.gif",
+        "night": "cloudy-night.gif"
+      }
+    },
+    {
+      "name": "rain",
+      "label": "Rain",
+      "wmo_codes": [
+        51,
+        53,
+        55,
+        56,
+        57,
+        61,
+        63,
+        65,
+        66,
+        67,
+        80,
+        81,
+        82,
+        95,
+        96,
+        99
+      ],
+      "variants": {
+        "day": "rain-day.gif",
+        "night": "rain-night.gif"
+      }
+    },
+    {
+      "name": "snow",
+      "label": "Snow",
+      "wmo_codes": [
+        71,
+        73,
+        75,
+        77,
+        85,
+        86
+      ],
+      "variants": {
+        "day": "snow-day.gif",
+        "night": "snow-night.gif"
+      }
+    },
+    {
+      "name": "fog",
+      "label": "Fog",
+      "wmo_codes": [
+        45,
+        48
+      ],
+      "variants": {
+        "day": "fog-day.gif",
+        "night": "fog-night.gif"
+      }
+    }
+  ]
+}

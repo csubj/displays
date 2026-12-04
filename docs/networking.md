@@ -19,12 +19,21 @@ front of `displayd`, and `displayd` as the only client of the panel addresses.
   networking, port-forward or extra route is needed. Substitute your own LAN
   range for `10.0.0.0/24`.
 - The chart's NetworkPolicy fences the pod to exactly the configured panel IPs
-  on port 80 plus DNS (and public HTTPS when the weather loop is on). Both the
+  on port 80 plus DNS, and public HTTPS (443, RFC 1918 ranges excluded) when
+  the weather loop or any bus board is configured. The weather loop calls
+  Open-Meteo, and bus boards call OneBusAway
+  (`api.pugetsound.onebusaway.org`). Both the
   policy and `config.json` are rendered from the `devices` value, so a moved
   reservation is one values change.
 - Device addresses are LAN IPs in the install values. NetworkPolicy cannot match
   a DNS name, so hostnames (including Awtrix's `awtrixng-*.local`) are only
   useful if you also forward CoreDNS to the LAN resolver.
+- The panels never connect to displayd. Every bus board frame is pushed to
+  the panel, so no route from the panel VLAN to the cluster is needed.
+- Bus boards need the OneBusAway key in a Secret
+  (`kubectl create secret generic -n displays displays-transit --from-literal=key=<key>`).
+  The chart passes it to the pod as `DISPLAYS_TRANSIT_KEY`, and the pod will
+  not start bus boards without it.
 - Traffic to the panels stays plain HTTP. TLS terminates at Traefik on the
   ingress side; the device hop is inside the LAN and is the only TLS boundary.
 

@@ -47,4 +47,4 @@ def list_scenes() -> list[type[Scene]]:
 
 
 # Import built-in scenes so their decorators run.
-from scenes import ferry, ferry_34  # noqa: E402,F401
+from scenes import bus, ferry, ferry_34  # noqa: E402,F401
