@@ -155,7 +155,7 @@ func TestRejects(t *testing.T) {
 		"bus boards need frame uploads": {"--set", base + ",devices[1].name=tc,devices[1].kind=awtrix,devices[1].address=10.0.0.8," +
 			"busBoards[0].name=home,busBoards[0].device=tc,busBoards[0].stops[0].id=s1,busBoards[0].stops[0].label=X"},
 		"transit.existingSecret": {"--set", base + ",transit.existingSecret=,busBoards[0].name=home,busBoards[0].device=pixoo,busBoards[0].stops[0].id=s1,busBoards[0].stops[0].label=X"},
-		"minItems":               {"--set", base, "-f", noStops},
+		"stops":                  {"--set", base, "-f", noStops}, // wording differs between helm 3 and 4
 	}
 	for want, args := range cases {
 		out, err := render(t, args...)
