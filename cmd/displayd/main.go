@@ -76,8 +76,12 @@ func run() error {
 			Interval: time.Duration(wi.IntervalMinutes) * time.Minute,
 			Hold:     time.Duration(wi.HoldMinutes) * time.Minute,
 			Log:      log,
+
+			SpecialChance:   *wi.SpecialChance,
+			SpecialDuration: time.Duration(wi.SpecialMinutes) * time.Minute,
 		}
 		api.OnWrite = idleLoop.NoteWrite
+		api.Idle = map[string]httpapi.IdleController{wi.Device: idleLoop}
 	}
 
 	srv := &http.Server{
@@ -101,7 +105,8 @@ func run() error {
 	defer stop()
 
 	if idleLoop != nil {
-		log.Info("weather idle loop enabled", "device", idleLoop.Device, "interval", idleLoop.Interval)
+		log.Info("weather idle loop enabled", "device", idleLoop.Device, "interval", idleLoop.Interval,
+			"special_chance", idleLoop.SpecialChance)
 		go idleLoop.Run(ctx)
 	}
 

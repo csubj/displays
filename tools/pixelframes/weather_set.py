@@ -31,7 +31,7 @@ import animation  # noqa: E402
 import output  # noqa: E402
 from scenes import get_scene  # noqa: E402
 from scenes.ferry import variant_name  # noqa: E402
-from scenes.weather import CONDITIONS, WINDY_KPH, WINDY_OVERRIDES  # noqa: E402
+from scenes.weather import ALL_CONDITIONS as CONDITIONS, WINDY_KPH, WINDY_OVERRIDES  # noqa: E402
 
 SET_NAME = "seattle-ferry"
 DEFAULT_CONDITION = "cloudy"   # it is Seattle
@@ -52,7 +52,7 @@ def render_one(job):
 def build_manifest(frames_total: int, delay_ms: int) -> dict:
     return {
         "set": SET_NAME,
-        "description": "WSF ferry crossing Elliott Bay, one loop per weather condition and time of day",
+        "description": "WSF ferry crossing Elliott Bay, one loop per weather condition and time of day; manual conditions are shown only when triggered",
         "width": 64,
         "height": 64,
         "frames": frames_total,
@@ -65,6 +65,7 @@ def build_manifest(frames_total: int, delay_ms: int) -> dict:
                 "name": c.name,
                 "label": c.label,
                 "wmo_codes": list(c.wmo),
+                **({"manual": True} if c.manual else {}),
                 "variants": {
                     "day": file_name(c.name, False),
                     "night": file_name(c.name, True),
@@ -76,6 +77,7 @@ def build_manifest(frames_total: int, delay_ms: int) -> dict:
 
 
 def contact_sheet(path, renders, scale=3, gap=4, cols=6):
+    renders = list(renders)
     tiles = [(c, n, f[0]) for c, n, f, _ in renders]
     size = 64 * scale
     rows = (len(tiles) + cols - 1) // cols

@@ -55,6 +55,9 @@ type Condition struct {
 	Label    string               `json:"label"`
 	WMOCodes []int                `json:"wmo_codes"`
 	Variants map[TimeOfDay]string `json:"variants"`
+	// Manual conditions (meteors, ufo-attack, ...) are never chosen from a
+	// forecast; they are shown only when explicitly triggered.
+	Manual bool `json:"manual"`
 }
 
 // ErrUnknownCondition is returned for a condition the set has no variant for.
@@ -100,6 +103,9 @@ func Load(fsys fs.FS, dir string) (*Set, error) {
 				return nil, fmt.Errorf("animset: %s: condition %q: %w", dir, c.Name, err)
 			}
 		}
+		if c.Manual && len(c.WMOCodes) > 0 {
+			return nil, fmt.Errorf("animset: %s: manual condition %q must not list WMO codes", dir, c.Name)
+		}
 		for _, code := range c.WMOCodes {
 			if prev, dup := s.byWMO[code]; dup {
 				return nil, fmt.Errorf("animset: %s: WMO code %d maps to both %q and %q", dir, code, prev, c.Name)
@@ -108,17 +114,17 @@ func Load(fsys fs.FS, dir string) (*Set, error) {
 		}
 		s.byName[c.Name] = c
 	}
-	if _, ok := s.byName[m.DefaultCondition]; !ok {
-		return nil, fmt.Errorf("animset: %s: default condition %q is not in the set", dir, m.DefaultCondition)
+	if c, ok := s.byName[m.DefaultCondition]; !ok || c.Manual {
+		return nil, fmt.Errorf("animset: %s: default condition %q is not a forecast condition in the set", dir, m.DefaultCondition)
 	}
 	for _, name := range m.WindyOverrides {
-		if _, ok := s.byName[name]; !ok {
-			return nil, fmt.Errorf("animset: %s: windy override %q is not in the set", dir, name)
+		if c, ok := s.byName[name]; !ok || c.Manual {
+			return nil, fmt.Errorf("animset: %s: windy override %q is not a forecast condition in the set", dir, name)
 		}
 		s.windy[name] = true
 	}
 	if len(s.windy) > 0 {
-		if _, ok := s.byName["windy"]; !ok {
+		if c, ok := s.byName["windy"]; !ok || c.Manual {
 			return nil, fmt.Errorf("animset: %s: windy_overrides set but no \"windy\" condition", dir)
 		}
 	}
@@ -145,6 +151,24 @@ func (s *Set) WMOCodes() []int {
 	}
 	sort.Ints(out)
 	return out
+}
+
+// Manual lists the conditions that are only shown when explicitly
+// triggered, in manifest order.
+func (s *Set) Manual() []string {
+	var out []string
+	for _, c := range s.manifest.Conditions {
+		if c.Manual {
+			out = append(out, c.Name)
+		}
+	}
+	return out
+}
+
+// IsManual reports whether a condition exists and is trigger-only.
+func (s *Set) IsManual(condition string) bool {
+	c, ok := s.byName[condition]
+	return ok && c.Manual
 }
 
 // Has reports whether the set has a condition of that name.

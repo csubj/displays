@@ -212,15 +212,63 @@ loop matching the current weather on one panel:
 
 ```json
 "weather_idle": {"device": "pixoo-64", "latitude": 47.6062, "longitude": -122.3321,
-                 "interval_minutes": 15, "hold_minutes": 5}
+                 "interval_minutes": 15, "hold_minutes": 5,
+                 "special_chance": 0.005, "special_minutes": 30}
 ```
 
-Every `interval_minutes` (default 15) it reads `weather_code`, `wind_speed_10m`
-and `is_day` from Open-Meteo (no API key), picks the variant with `Choose`, and
-uploads it. It re-uploads only when the variant changes or something else drew
+Every `interval_minutes` (default 15) it reads `weather_code` and
+`wind_speed_10m` from Open-Meteo (no API key), picks the condition with
+`Choose`, and uploads it. Day vs night comes from the actual sunrise and sunset
+at the location (Open-Meteo `daily=sunrise,sunset`, yesterday through
+tomorrow), and the loop also wakes 5 s after each sunrise and sunset, so the
+panel flips on time instead of at the next check. If the API has not answered
+yet, it uses Open-Meteo's `is_day`, and before any answer the local clock
+(07:00-19:00). `GET /v1/devices/<name>/idle` shows `daylight` and
+`next_sun_event`. It re-uploads only when the variant changes or something else drew
 over it, and it stays off the panel for `hold_minutes` after any API write
 (text, frames, gif, clear). The pod needs HTTPS egress, which the
 NetworkPolicy allows to public addresses on 443.
+
+#### Special conditions (explicit trigger only)
+
+The ferry set also has eight trigger-only conditions. They carry
+`"manual": true` and no WMO codes in `manifest.json`, so no forecast ever picks
+them:
+
+| condition | what happens |
+|---|---|
+| `meteors` | fireballs streak across the sky and splash into the bay |
+| `lake-of-fire` | Elliott Bay is lava: bubbling, flames at the hull, embers rising |
+| `ufo-attack` | a saucer tractor-beams a car and a cow off the deck, lasers the water |
+| `kraken` | purple tentacles rise around the ferry in a storm; an eye blinks off the bow |
+| `rubber-duck` | a giant rubber duck bobs behind the ferry |
+| `rainier-eruption` | Mount Rainier erupts: ash plume, lava bombs, ashfall |
+| `ghost-ferry` | the ferry is a flickering spectre, with little ghosts circling it |
+| `frog-rain` | it rains frogs; a frog on the stack croaks |
+
+Every one has a day and a night variant. A triggered special keeps following
+the forecast's `is_day` on every tick, so one that runs past sunset switches to
+its night loop.
+
+```bash
+# show one now, for 20 minutes (default 30, max 24h)
+curl -sS -X POST $D/v1/devices/pixoo-64/idle/special \
+  -d '{"condition":"ufo-attack","duration_minutes":20}'
+curl -sS $D/v1/devices/pixoo-64/idle              # status + list of specials
+curl -sS -X DELETE $D/v1/devices/pixoo-64/idle/special   # back to the weather now
+```
+
+**Random specials.** Each scheduled check (not the sunrise/sunset wake-ups) has
+a `special_chance` probability (default `0.005`, about once every 2-3 days at a
+15-minute interval; `0` turns it off) of starting a random special for
+`special_minutes` (default 30). No roll happens while a special is already up.
+The status shows `"special_random": true` for one picked this way. Helm values:
+`weatherIdle.specialChance`, `weatherIdle.specialMinutes`.
+
+A trigger paints at once, even during a hold, and stays the idle image until it
+expires. Other API writes still pause it for `hold_minutes`, and it comes back
+afterwards if it hasn't expired. The art lives in
+`tools/pixelframes/scenes/specials.py`; `make animations` regenerates it.
 
 ## Local development
 
