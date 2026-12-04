@@ -64,7 +64,8 @@ func TestExampleConfigLoads(t *testing.T) {
 		t.Fatalf("rendered config rejected by internal/config: %v", err)
 	}
 	if len(cfg.Devices) != 2 || cfg.WeatherIdle == nil || cfg.WeatherIdle.Device != "pixoo-64" ||
-		cfg.WeatherIdle.IntervalMinutes != 15 {
+		cfg.WeatherIdle.IntervalMinutes != 15 || cfg.WeatherIdle.SpecialChance == nil ||
+		*cfg.WeatherIdle.SpecialChance != 0.005 || cfg.WeatherIdle.SpecialMinutes != 30 {
 		t.Fatalf("unexpected config %+v", cfg)
 	}
 	for _, kind := range []string{"kind: ConfigMap", "kind: Deployment", "kind: Service", "kind: Ingress", "kind: NetworkPolicy"} {
@@ -121,6 +122,7 @@ func TestRejects(t *testing.T) {
 		"needs frame uploads":    {"--set", "devices[0].name=tc,devices[0].kind=awtrix,devices[0].address=10.0.0.9,weatherIdle.enabled=true,weatherIdle.device=tc,weatherIdle.latitude=47,weatherIdle.longitude=-122"},
 		"latitude and longitude": {"--set", base + ",weatherIdle.enabled=true,weatherIdle.device=pixoo"},
 		"kind":                   {"--set", "devices[0].name=x,devices[0].kind=lametric,devices[0].address=10.0.0.9"},
+		"specialChance":          {"--set", base + ",weatherIdle.specialChance=2"},
 	}
 	for want, args := range cases {
 		out, err := render(t, args...)

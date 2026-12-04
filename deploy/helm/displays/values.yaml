@@ -32,6 +32,11 @@ weatherIdle:
   longitude: 0
   intervalMinutes: 15
   holdMinutes: 5
+  # Chance (0-1) per check of showing a random special (meteors, ufo-attack,
+  # ...) instead of the weather; 0.005 is about once every 2-3 days at 15 min.
+  specialChance: 0.005
+  # How long a random special stays up.
+  specialMinutes: 30
 
 service:
   port: 80

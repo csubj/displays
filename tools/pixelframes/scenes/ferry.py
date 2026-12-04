@@ -21,7 +21,8 @@ from canvas import blend, loop_phase, loop_scroll, noise
 from scenes import register
 from scenes.sound import (draw_city, draw_sky, draw_water,
                           draw_weather, flash_level, wave_value)
-from scenes.weather import CONDITIONS, Look, look, scale
+from scenes import specials
+from scenes.weather import ALL_CONDITIONS, Look, look, scale
 
 # ---------------------------------------------------------------- palette ----
 WHITE = (238, 240, 242)
@@ -203,12 +204,15 @@ def draw_vessel(lk: Look, t, frame) -> tuple[Layer, int]:
     return L, wl
 
 
-def composite(c, L: Layer, lk: Look):
+def composite(c, L: Layer, lk: Look, alpha: float = 1.0):
     fog = lk.cond.fog * (0.45 if not lk.night else 0.32) + max(0.0, lk.cond.haze - 0.5) * 0.25
     for (x, y), col in L.pix.items():
         if fog:
             col = blend(col, lk.fog_col, fog)
-        c.px(x, y, col)
+        if alpha >= 1.0:
+            c.px(x, y, col)
+        else:
+            c.mix(x, y, col, alpha)
 
 
 def reflect(c, L: Layer, lk: Look, t, wl):
@@ -285,21 +289,31 @@ class FerryScene(Scene):
 
     def render(self, c, t, frame):
         lk = look(self.condition, self.night)
+        hook = lambda stage: specials.hook(lk, stage)  # noqa: E731
         draw_sky(c, lk, t, frame)
         draw_city(c, lk, t, frame)
+        if f := hook("backdrop"):
+            f(c, lk, t, frame)
         draw_water(c, lk, t, frame)
+        if f := hook("water"):
+            f(c, lk, t, frame)
         L, wl = draw_vessel(lk, t, frame)
+        alpha = 1.0
+        if f := hook("vessel"):
+            alpha = f(L, lk, t, frame)
         reflect(c, L, lk, t, wl)
-        composite(c, L, lk)
+        composite(c, L, lk, alpha)
         draw_wash(c, lk, t, frame, wl)
         draw_weather(c, lk, t, frame)
+        if f := hook("front"):
+            f(c, lk, t, frame, wl)
 
 
 def variant_name(condition: str, night: bool) -> str:
     return f"seattle-ferry-{condition}-{'night' if night else 'day'}"
 
 
-for _cond in CONDITIONS:
+for _cond in ALL_CONDITIONS:
     for _night in (False, True):
         register(type(
             "Ferry_" + _cond.name.replace("-", "_") + ("_night" if _night else "_day"),

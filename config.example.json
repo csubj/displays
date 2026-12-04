@@ -23,6 +23,8 @@
     "latitude": 47.6062,
     "longitude": -122.3321,
     "interval_minutes": 15,
-    "hold_minutes": 5
+    "hold_minutes": 5,
+    "special_chance": 0.005,
+    "special_minutes": 30
   }
 }
