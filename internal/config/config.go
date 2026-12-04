@@ -28,7 +28,59 @@ type File struct {
 	// WeatherIdle, when set, keeps a weather-matched ferry loop on one panel
 	// while nothing else is using it.
 	WeatherIdle *WeatherIdle `json:"weather_idle"`
+	// Transit configures the OneBusAway client used by bus boards.
+	Transit *Transit `json:"transit"`
+	// BusBoards are named presets a client can show with
+	// POST /v1/devices/{name}/bus.
+	BusBoards []BusBoard `json:"bus_boards"`
+
+	// TransitKey is the OneBusAway API key from DISPLAYS_TRANSIT_KEY. It is
+	// never read from the file and never serialised.
+	TransitKey string `json:"-"`
 }
+
+// TransitKeyEnv names the environment variable that carries the OneBusAway
+// API key.
+const TransitKeyEnv = "DISPLAYS_TRANSIT_KEY"
+
+// Transit configures the OneBusAway client.
+type Transit struct {
+	// BaseURL defaults to the Puget Sound deployment.
+	BaseURL string `json:"base_url"`
+	// TimeoutSeconds bounds each request. Default 10.
+	TimeoutSeconds int `json:"timeout_seconds"`
+}
+
+// BusBoard is one named bus board preset.
+type BusBoard struct {
+	Name string `json:"name"`
+	// Device must be a frame-capable panel (checked when the service wires
+	// the drivers, because only the driver knows).
+	Device string `json:"device"`
+	// PollSeconds between upstream requests per stop. Default 30, range
+	// [20, 300].
+	PollSeconds int `json:"poll_seconds"`
+	// LookaheadMinutes of arrivals to request. Default 60, range [5, 180].
+	LookaheadMinutes int       `json:"lookahead_minutes"`
+	Stops            []BusStop `json:"stops"`
+}
+
+// BusStop is one OneBusAway stop on a board.
+type BusStop struct {
+	// ID is the OneBusAway stop id, e.g. "1_22630".
+	ID    string `json:"id"`
+	Label string `json:"label"`
+	// Routes are route short names to show; empty shows every route.
+	Routes []string `json:"routes"`
+}
+
+// Bus board limits.
+const (
+	MinPollSeconds      = 20
+	MaxPollSeconds      = 300
+	MinLookaheadMinutes = 5
+	MaxLookaheadMinutes = 180
+)
 
 // WeatherIdle configures the weather idle loop (see internal/idle).
 type WeatherIdle struct {
@@ -111,5 +163,84 @@ func Load(path string) (*File, error) {
 			wi.SpecialMinutes = 30
 		}
 	}
+	if err := f.validateBusBoards(seen); err != nil {
+		return nil, err
+	}
 	return &f, nil
+}
+
+// validateBusBoards fills bus board defaults and rejects invalid presets.
+// Every error names the board and the field.
+func (f *File) validateBusBoards(devices map[string]bool) error {
+	if f.Transit == nil {
+		f.Transit = &Transit{}
+	}
+	if f.Transit.TimeoutSeconds <= 0 {
+		f.Transit.TimeoutSeconds = 10
+	}
+	if len(f.BusBoards) == 0 {
+		return nil
+	}
+	f.TransitKey = strings.TrimSpace(os.Getenv(TransitKeyEnv))
+	if f.TransitKey == "" {
+		return fmt.Errorf("config: bus_boards are configured but %s is not set", TransitKeyEnv)
+	}
+	names := map[string]bool{}
+	for i := range f.BusBoards {
+		b := &f.BusBoards[i]
+		b.Name = strings.TrimSpace(b.Name)
+		if b.Name == "" {
+			return fmt.Errorf("config: bus_boards[%d].name is required", i)
+		}
+		if names[b.Name] {
+			return fmt.Errorf("config: duplicate bus board name %q", b.Name)
+		}
+		names[b.Name] = true
+		if !devices[b.Device] {
+			return fmt.Errorf("config: bus board %q: device %q is not a configured device", b.Name, b.Device)
+		}
+		if b.PollSeconds == 0 {
+			b.PollSeconds = 30
+		}
+		if b.PollSeconds < MinPollSeconds || b.PollSeconds > MaxPollSeconds {
+			return fmt.Errorf("config: bus board %q: poll_seconds %d must be between %d and %d",
+				b.Name, b.PollSeconds, MinPollSeconds, MaxPollSeconds)
+		}
+		if b.LookaheadMinutes == 0 {
+			b.LookaheadMinutes = 60
+		}
+		if b.LookaheadMinutes < MinLookaheadMinutes || b.LookaheadMinutes > MaxLookaheadMinutes {
+			return fmt.Errorf("config: bus board %q: lookahead_minutes %d must be between %d and %d",
+				b.Name, b.LookaheadMinutes, MinLookaheadMinutes, MaxLookaheadMinutes)
+		}
+		if len(b.Stops) == 0 {
+			return fmt.Errorf("config: bus board %q: stops must not be empty", b.Name)
+		}
+		for j := range b.Stops {
+			s := &b.Stops[j]
+			s.ID, s.Label = strings.TrimSpace(s.ID), strings.TrimSpace(s.Label)
+			if s.ID == "" {
+				return fmt.Errorf("config: bus board %q: stops[%d].id is required", b.Name, j)
+			}
+			if s.Label == "" {
+				return fmt.Errorf("config: bus board %q: stops[%d].label is required", b.Name, j)
+			}
+			for k, r := range s.Routes {
+				if strings.TrimSpace(r) == "" {
+					return fmt.Errorf("config: bus board %q: stops[%d].routes[%d] is empty", b.Name, j, k)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// BusBoard returns the named preset.
+func (f *File) BusBoard(name string) (BusBoard, bool) {
+	for _, b := range f.BusBoards {
+		if b.Name == name {
+			return b, true
+		}
+	}
+	return BusBoard{}, false
 }

@@ -34,6 +34,7 @@ import (
 
 	"github.com/csubj/displays/internal/animset"
 	"github.com/csubj/displays/internal/device"
+	"github.com/csubj/displays/internal/panel"
 	"github.com/csubj/displays/internal/weather"
 )
 
@@ -70,6 +71,12 @@ type Loop struct {
 	SpecialDuration time.Duration
 	// Rand returns a float in [0,1); default math/rand/v2.Float64. For tests.
 	Rand func() float64
+
+	// Gate, when set, runs every upload. The panel arbiter uses it to keep
+	// the loop off the panel while a bus session owns it (the upload is then
+	// refused with panel.ErrNotOwner) and to abandon an upload in flight when
+	// a session starts.
+	Gate func(ctx context.Context, upload func(context.Context) error) error
 
 	// paint serialises Tick, Trigger and Cancel so two uploads never overlap.
 	paint sync.Mutex
@@ -185,11 +192,38 @@ func (l *Loop) tick(ctx context.Context, roll bool) string {
 		l.rollSpecial()
 	}
 	key, err := l.refresh(ctx, false)
+	if errors.Is(err, panel.ErrNotOwner) {
+		l.Log.Info("idle: bus session owns the panel, skipping", "device", l.Device)
+		return ""
+	}
 	if err != nil {
 		l.Log.Warn("idle: refresh failed", "device", l.Device, "error", err)
 		return ""
 	}
 	return key
+}
+
+// Repaint shows the idle content now, ignoring the hold: a bus session that
+// just ended hands the panel back with it. An unexpired special is kept.
+func (l *Loop) Repaint(ctx context.Context) error {
+	l.paint.Lock()
+	defer l.paint.Unlock()
+	l.mu.Lock()
+	l.lastOther = time.Time{}
+	l.mu.Unlock()
+	_, err := l.refresh(ctx, true)
+	return err
+}
+
+// Reading returns the last good weather reading, or nil before the first.
+func (l *Loop) Reading() *weather.Current {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.reading == nil {
+		return nil
+	}
+	r := *l.reading
+	return &r
 }
 
 // Trigger shows a condition (normally a manual special such as "ufo-attack")
@@ -305,7 +339,19 @@ func (l *Loop) refresh(ctx context.Context, force bool) (string, error) {
 	if max := l.Framer.MaxFrames(); max > 0 && len(frames) > max {
 		frames = frames[:max]
 	}
-	if err := l.Framer.SendFrames(ctx, frames, delay); err != nil {
+	upload := func(ctx context.Context) error { return l.Framer.SendFrames(ctx, frames, delay) }
+	if l.Gate != nil {
+		err = l.Gate(ctx, upload)
+	} else {
+		err = upload(ctx)
+	}
+	if errors.Is(err, panel.ErrNotOwner) {
+		l.mu.Lock()
+		l.showing = ""
+		l.mu.Unlock()
+		return "", err
+	}
+	if err != nil {
 		return "", fmt.Errorf("upload %s: %w", key, err)
 	}
 	l.mu.Lock()

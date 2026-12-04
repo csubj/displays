@@ -47,6 +47,27 @@ offending value so a bad release never reaches a pod restart loop.
 {{- end -}}
 {{- end -}}
 {{- end -}}
+{{- $boards := dict -}}
+{{- range .Values.busBoards -}}
+{{- if hasKey $boards .name -}}
+{{- fail (printf "busBoards: duplicate board name %q" .name) -}}
+{{- end -}}
+{{- $_ := set $boards .name true -}}
+{{- if not (hasKey $seen .device) -}}
+{{- fail (printf "busBoards %q: device %q is not in devices" .name .device) -}}
+{{- end -}}
+{{- if ne (get $seen .device) "pixoo" -}}
+{{- fail (printf "busBoards %q: device %q is kind %q; bus boards need frame uploads (pixoo)" .name .device (get $seen .device)) -}}
+{{- end -}}
+{{- end -}}
+{{- if and .Values.busBoards (not .Values.transit.existingSecret) -}}
+{{- fail "busBoards need transit.existingSecret: a Secret holding the OneBusAway key" -}}
+{{- end -}}
+{{- end -}}
+
+{{/* Public HTTPS egress: Open-Meteo for the weather loop, OneBusAway for bus boards. */}}
+{{- define "displays.httpsEgress" -}}
+{{- if or .Values.weatherIdle.enabled .Values.busBoards -}}true{{- end -}}
 {{- end -}}
 
 {{/* config.json as read by internal/config. */}}
@@ -64,6 +85,23 @@ offending value so a bad release never reaches a pod restart loop.
 {{- if .enabled -}}
 {{- $_ := set $cfg "weather_idle" (dict "device" .device "latitude" .latitude "longitude" .longitude "interval_minutes" (int .intervalMinutes) "hold_minutes" (int .holdMinutes) "special_chance" (.specialChance | default 0.0 | float64) "special_minutes" (int (.specialMinutes | default 30))) -}}
 {{- end -}}
+{{- end -}}
+{{- if .Values.busBoards -}}
+{{- $boards := list -}}
+{{- range .Values.busBoards -}}
+{{- $stops := list -}}
+{{- range .stops -}}
+{{- $st := dict "id" (toString .id) "label" .label -}}
+{{- with .routes }}{{ $_ := set $st "routes" (toStrings .) }}{{ end -}}
+{{- $stops = append $stops $st -}}
+{{- end -}}
+{{- $b := dict "name" .name "device" .device "stops" $stops -}}
+{{- with .pollSeconds }}{{ $_ := set $b "poll_seconds" (int .) }}{{ end -}}
+{{- with .lookaheadMinutes }}{{ $_ := set $b "lookahead_minutes" (int .) }}{{ end -}}
+{{- $boards = append $boards $b -}}
+{{- end -}}
+{{- $_ := set $cfg "bus_boards" $boards -}}
+{{- $_ := set $cfg "transit" (dict "base_url" .Values.transit.baseUrl "timeout_seconds" (int (.Values.transit.timeoutSeconds | default 10))) -}}
 {{- end -}}
 {{- toPrettyJson $cfg -}}
 {{- end -}}

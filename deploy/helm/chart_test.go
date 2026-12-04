@@ -59,6 +59,7 @@ func TestExampleConfigLoads(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("DISPLAYS_API_TOKEN", "")
+	t.Setenv(config.TransitKeyEnv, "from-secret")
 	cfg, err := config.Load(p)
 	if err != nil {
 		t.Fatalf("rendered config rejected by internal/config: %v", err)
@@ -67,6 +68,11 @@ func TestExampleConfigLoads(t *testing.T) {
 		cfg.WeatherIdle.IntervalMinutes != 15 || cfg.WeatherIdle.SpecialChance == nil ||
 		*cfg.WeatherIdle.SpecialChance != 0.005 || cfg.WeatherIdle.SpecialMinutes != 30 {
 		t.Fatalf("unexpected config %+v", cfg)
+	}
+	home, ok := cfg.BusBoard("home")
+	if !ok || home.Device != "pixoo-64" || home.PollSeconds != 30 || len(home.Stops) != 1 ||
+		home.Stops[0].ID != "1_22630" || home.Stops[0].Routes[0] != "21" || cfg.Transit.TimeoutSeconds != 10 {
+		t.Fatalf("bus board %+v transit %+v", home, cfg.Transit)
 	}
 	for _, kind := range []string{"kind: ConfigMap", "kind: Deployment", "kind: Service", "kind: Ingress", "kind: NetworkPolicy"} {
 		if !strings.Contains(out, kind) {
@@ -101,6 +107,24 @@ func TestDefaultsAreNarrow(t *testing.T) {
 	}
 }
 
+func TestBusBoardsWithoutWeatherIdle(t *testing.T) {
+	out := mustRender(t, "--set", "devices[0].name=p,devices[0].kind=pixoo,devices[0].address=10.0.0.9,"+
+		"busBoards[0].name=home,busBoards[0].device=p,busBoards[0].stops[0].id=1_22630,busBoards[0].stops[0].label=X")
+	if !strings.Contains(out, "port: 443") {
+		t.Error("bus boards need public HTTPS egress even with weatherIdle off")
+	}
+	if !strings.Contains(out, "name: DISPLAYS_TRANSIT_KEY") || !strings.Contains(out, "name: displays-transit") {
+		t.Error("transit key is not passed from the Secret")
+	}
+	cfgJSON := configJSON(t, out)
+	if strings.Contains(cfgJSON, "TRANSIT_KEY") || strings.Contains(cfgJSON, `"key"`) {
+		t.Errorf("config.json must not carry the key:\n%s", cfgJSON)
+	}
+	if strings.Contains(cfgJSON, "weather_idle") {
+		t.Error("weather_idle rendered while disabled")
+	}
+}
+
 func TestChecksumFollowsConfig(t *testing.T) {
 	sum := func(addr string) string {
 		out := mustRender(t, "--set", "devices[0].name=p,devices[0].kind=pixoo,devices[0].address="+addr)
@@ -115,14 +139,23 @@ func TestChecksumFollowsConfig(t *testing.T) {
 
 func TestRejects(t *testing.T) {
 	base := "devices[0].name=pixoo,devices[0].kind=pixoo,devices[0].address=10.0.0.9"
+	noStops := filepath.Join(t.TempDir(), "no-stops.yaml")
+	if err := os.WriteFile(noStops, []byte("busBoards:\n  - name: home\n    device: pixoo\n    stops: []\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	cases := map[string][]string{
-		"no devices":             {},
-		"duplicate device name":  {"--set", base + ",devices[1].name=pixoo,devices[1].kind=awtrix,devices[1].address=10.0.0.8"},
-		"is not in devices":      {"--set", base + ",weatherIdle.enabled=true,weatherIdle.device=ghost,weatherIdle.latitude=47,weatherIdle.longitude=-122"},
-		"needs frame uploads":    {"--set", "devices[0].name=tc,devices[0].kind=awtrix,devices[0].address=10.0.0.9,weatherIdle.enabled=true,weatherIdle.device=tc,weatherIdle.latitude=47,weatherIdle.longitude=-122"},
-		"latitude and longitude": {"--set", base + ",weatherIdle.enabled=true,weatherIdle.device=pixoo"},
-		"kind":                   {"--set", "devices[0].name=x,devices[0].kind=lametric,devices[0].address=10.0.0.9"},
-		"specialChance":          {"--set", base + ",weatherIdle.specialChance=2"},
+		"no devices":                           {},
+		"duplicate device name":                {"--set", base + ",devices[1].name=pixoo,devices[1].kind=awtrix,devices[1].address=10.0.0.8"},
+		"is not in devices":                    {"--set", base + ",weatherIdle.enabled=true,weatherIdle.device=ghost,weatherIdle.latitude=47,weatherIdle.longitude=-122"},
+		"needs frame uploads":                  {"--set", "devices[0].name=tc,devices[0].kind=awtrix,devices[0].address=10.0.0.9,weatherIdle.enabled=true,weatherIdle.device=tc,weatherIdle.latitude=47,weatherIdle.longitude=-122"},
+		"latitude and longitude":               {"--set", base + ",weatherIdle.enabled=true,weatherIdle.device=pixoo"},
+		"kind":                                 {"--set", "devices[0].name=x,devices[0].kind=lametric,devices[0].address=10.0.0.9"},
+		"specialChance":                        {"--set", base + ",weatherIdle.specialChance=2"},
+		"busBoards \"home\": device \"ghost\"": {"--set", base + ",busBoards[0].name=home,busBoards[0].device=ghost,busBoards[0].stops[0].id=s1,busBoards[0].stops[0].label=X"},
+		"bus boards need frame uploads": {"--set", base + ",devices[1].name=tc,devices[1].kind=awtrix,devices[1].address=10.0.0.8," +
+			"busBoards[0].name=home,busBoards[0].device=tc,busBoards[0].stops[0].id=s1,busBoards[0].stops[0].label=X"},
+		"transit.existingSecret": {"--set", base + ",transit.existingSecret=,busBoards[0].name=home,busBoards[0].device=pixoo,busBoards[0].stops[0].id=s1,busBoards[0].stops[0].label=X"},
+		"minItems":               {"--set", base, "-f", noStops},
 	}
 	for want, args := range cases {
 		out, err := render(t, args...)

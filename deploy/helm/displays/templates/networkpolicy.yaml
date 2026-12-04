@@ -23,7 +23,8 @@ spec:
         - protocol: TCP
           port: {{ $.Values.networkPolicy.panelPort }}
     {{- end }}
-    {{- if .Values.weatherIdle.enabled }}
+    {{- if include "displays.httpsEgress" . }}
+    # Open-Meteo (weather loop) and OneBusAway (bus boards)
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0

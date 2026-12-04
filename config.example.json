@@ -26,5 +26,26 @@
     "hold_minutes": 5,
     "special_chance": 0.005,
     "special_minutes": 30
-  }
+  },
+  "transit": {
+    "base_url": "https://api.pugetsound.onebusaway.org",
+    "timeout_seconds": 10
+  },
+  "bus_boards": [
+    {
+      "name": "home",
+      "device": "pixoo-64",
+      "poll_seconds": 30,
+      "lookahead_minutes": 60,
+      "stops": [
+        {
+          "id": "1_22630",
+          "label": "35th Elmgrove",
+          "routes": [
+            "21"
+          ]
+        }
+      ]
+    }
+  ]
 }

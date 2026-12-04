@@ -13,3 +13,10 @@ var Animations embed.FS
 
 // SeattleFerry is the directory of the weather-aware ferry set inside Animations.
 const SeattleFerry = "animations/seattle-ferry"
+
+// BusBoard and BusBoardRapidRide are the bus board background sets inside
+// Animations: a green King County Metro coach and a red RapidRide coach.
+const (
+	BusBoard          = "animations/bus-board"
+	BusBoardRapidRide = "animations/bus-board-rapidride"
+)
