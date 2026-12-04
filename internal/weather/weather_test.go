@@ -5,16 +5,19 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 )
 
 func TestCurrent(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("current") != "weather_code,wind_speed_10m,is_day" {
+		q := r.URL.Query()
+		if q.Get("daily") != "sunrise,sunset" || q.Get("timeformat") != "unixtime" || q.Get("timezone") != "auto" {
 			t.Errorf("query %s", r.URL.RawQuery)
 		}
-		if _, err := w.Write([]byte(`{"current":{"time":"2025-01-01T12:00","weather_code":63,"wind_speed_10m":12.5,"is_day":0}}`)); err != nil {
-			t.Errorf("write: %v", err)
-		}
+		// 2026-12-03 Seattle: sunrise 07:42 PST (15:42Z), sunset 16:18 PST (00:18Z next day)
+		_, _ = w.Write([]byte(`{"current":{"time":1796342400,"weather_code":63,"wind_speed_10m":12.5,"is_day":0},
+			"daily":{"time":[1796198400,1796284800,1796371200],
+			"sunrise":[1796226060,1796312520,1796398980],"sunset":[1796256960,1796343480,1796429880]}}`))
 	}))
 	defer ts.Close()
 	c := New(47.6, -122.3)
@@ -23,7 +26,26 @@ func TestCurrent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.WMOCode != 63 || got.WindKPH != 12.5 || got.IsDay {
+	if got.WMOCode != 63 || got.WindKPH != 12.5 || got.IsDay || len(got.Sun) != 3 {
 		t.Fatalf("got %+v", got)
+	}
+	rise, set := got.Sun[1].Rise, got.Sun[1].Set
+	cases := []struct {
+		at      time.Time
+		day, ok bool
+		next    time.Time
+	}{
+		{rise.Add(-time.Minute), false, true, rise},
+		{rise, true, true, set},
+		{set.Add(-time.Second), true, true, set},
+		{set, false, true, got.Sun[2].Rise},
+		{got.Sun[0].Rise.Add(-time.Hour), false, false, got.Sun[0].Rise},
+	}
+	for _, tc := range cases {
+		day, ok := got.DayAt(tc.at)
+		next, _ := got.NextTransition(tc.at)
+		if day != tc.day || ok != tc.ok || !next.Equal(tc.next) {
+			t.Errorf("at %v: day=%v ok=%v next=%v; want %v %v %v", tc.at, day, ok, next, tc.day, tc.ok, tc.next)
+		}
 	}
 }

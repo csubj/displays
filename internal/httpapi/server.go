@@ -7,6 +7,7 @@
 package httpapi
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
@@ -16,8 +17,10 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/csubj/displays/internal/device"
+	"github.com/csubj/displays/internal/idle"
 )
 
 const maxBodyBytes = 4 << 20 // 4 MiB: room for a few 64x64 RGB24 frames
@@ -31,6 +34,17 @@ type Server struct {
 	// successful write (text, clear, frames, gif). The idle loop uses it to
 	// stay off a panel that something else is using.
 	OnWrite func(device string)
+
+	// Idle maps a device name to its idle loop, for the /idle routes. Devices
+	// without a loop answer 404 there.
+	Idle map[string]IdleController
+}
+
+// IdleController is the part of idle.Loop the API drives.
+type IdleController interface {
+	Status() idle.Status
+	Trigger(ctx context.Context, condition string, d time.Duration) (string, time.Time, error)
+	Cancel(ctx context.Context) (string, error)
 }
 
 func (s *Server) noteWrite(name string) {
@@ -58,6 +72,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/devices/{name}/brightness", s.handleBrightness)
 	mux.HandleFunc("POST /v1/devices/{name}/frames", s.handleFrames)
 	mux.HandleFunc("POST /v1/devices/{name}/gif", s.handleGIF)
+	mux.HandleFunc("GET /v1/devices/{name}/idle", s.handleIdleStatus)
+	mux.HandleFunc("POST /v1/devices/{name}/idle/special", s.handleIdleTrigger)
+	mux.HandleFunc("DELETE /v1/devices/{name}/idle/special", s.handleIdleCancel)
 	return s.withAuth(s.withLogging(mux))
 }
 
@@ -344,6 +361,78 @@ func (s *Server) handleGIF(w http.ResponseWriter, r *http.Request) {
 	}
 	s.noteWrite(d.Name())
 	writeJSON(w, http.StatusOK, map[string]any{"device": d.Name(), "status": "playing", "url": raw})
+}
+
+// --- idle loop ---
+
+func (s *Server) idleFor(w http.ResponseWriter, r *http.Request) (IdleController, bool) {
+	name := r.PathValue("name")
+	if _, ok := s.devices[name]; !ok {
+		writeError(w, http.StatusNotFound, fmt.Sprintf("unknown device %q", name))
+		return nil, false
+	}
+	l, ok := s.Idle[name]
+	if !ok {
+		writeError(w, http.StatusNotFound, fmt.Sprintf("device %q has no idle loop (set weather_idle in the config)", name))
+		return nil, false
+	}
+	return l, true
+}
+
+func (s *Server) handleIdleStatus(w http.ResponseWriter, r *http.Request) {
+	l, ok := s.idleFor(w, r)
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, l.Status())
+}
+
+type idleTriggerRequest struct {
+	// Condition is a condition of the animation set, normally a manual one
+	// such as "ufo-attack" (see GET .../idle for the list).
+	Condition string `json:"condition"`
+	// DurationMinutes the special stays up; 0 means the default (30).
+	DurationMinutes int `json:"duration_minutes"`
+}
+
+// handleIdleTrigger shows a special now and keeps it as the idle image until
+// it expires. The day or night variant follows the forecast's is_day.
+func (s *Server) handleIdleTrigger(w http.ResponseWriter, r *http.Request) {
+	l, ok := s.idleFor(w, r)
+	if !ok {
+		return
+	}
+	var req idleTriggerRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	if req.Condition == "" || req.DurationMinutes < 0 {
+		writeError(w, http.StatusBadRequest, "condition is required and duration_minutes must be >= 0")
+		return
+	}
+	key, until, err := l.Trigger(r.Context(), req.Condition, time.Duration(req.DurationMinutes)*time.Minute)
+	if errors.Is(err, idle.ErrUnknownCondition) {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err != nil {
+		s.writeDeviceError(w, r.PathValue("name"), err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"device": r.PathValue("name"), "showing": key, "until": until})
+}
+
+func (s *Server) handleIdleCancel(w http.ResponseWriter, r *http.Request) {
+	l, ok := s.idleFor(w, r)
+	if !ok {
+		return
+	}
+	key, err := l.Cancel(r.Context())
+	if err != nil {
+		s.writeDeviceError(w, r.PathValue("name"), err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"device": r.PathValue("name"), "showing": key})
 }
 
 // --- helpers ---

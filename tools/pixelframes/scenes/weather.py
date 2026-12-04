@@ -39,6 +39,15 @@ class Condition:
     celestial: bool = False    # sun / moon and stars visible
     rainier: bool = False      # the mountain shows through
     wmo: tuple[int, ...] = field(default_factory=tuple)
+    # Special (manual) conditions: no WMO code and never chosen from a
+    # forecast; displayd shows them only when explicitly triggered. `special`
+    # names the effect in scenes/specials.py.
+    special: str = ""
+    palette: str = ""      # sky/light palette key, default `name`
+
+    @property
+    def manual(self) -> bool:
+        return bool(self.special)
 
 
 CONDITIONS: list[Condition] = [
@@ -63,7 +72,31 @@ CONDITIONS: list[Condition] = [
               rainier=True, haze=0.22, wind=1.0),
 ]
 
-BY_NAME = {c.name: c for c in CONDITIONS}
+# Rare, silly and supernatural events. Each one keeps the day/night split: the
+# palette key picks a day and a night sky, and every effect checks lk.night.
+SPECIALS: list[Condition] = [
+    Condition("meteors", "Meteor shower", "none", celestial=True, rainier=True,
+              haze=0.2, wind=0.2, special="meteors"),
+    Condition("lake-of-fire", "Lake of fire", "overcast", cover=0.6, haze=0.55,
+              wind=0.35, special="lake-of-fire", palette="inferno"),
+    Condition("ufo-attack", "UFO attack", "none", celestial=True, haze=0.22,
+              wind=0.2, special="ufo-attack"),
+    Condition("kraken", "Kraken", "storm", cover=1.0, haze=0.6, wind=0.7,
+              lightning=True,
+              special="kraken", palette="rain"),
+    Condition("rubber-duck", "Giant rubber duck", "cumulus", cover=0.35,
+              celestial=True, haze=0.2, wind=0.2, special="rubber-duck",
+              palette="partly-cloudy"),
+    Condition("rainier-eruption", "Rainier erupts", "none", rainier=True,
+              haze=0.3, wind=0.3, special="rainier-eruption", palette="ashfall"),
+    Condition("ghost-ferry", "Ghost ferry", "overcast", cover=0.7, fog=0.25,
+              haze=0.5, wind=0.05, special="ghost-ferry", palette="spectral"),
+    Condition("frog-rain", "Raining frogs", "overcast", cover=1.0, haze=0.5,
+              wind=0.25, special="frog-rain", palette="drizzle"),
+]
+
+ALL_CONDITIONS: list[Condition] = CONDITIONS + SPECIALS
+BY_NAME = {c.name: c for c in ALL_CONDITIONS}
 
 
 def scale(col, k):
@@ -109,6 +142,11 @@ _SKY_DAY = {
     "thunderstorm": [(34, 36, 50), (48, 52, 66), (70, 74, 86), (98, 102, 110)],
     "snow": [(150, 154, 164), (168, 172, 180), (186, 190, 196), (204, 208, 212)],
     "windy": [(48, 110, 184), (78, 140, 204), (130, 180, 222), (186, 214, 232)],
+    "meteors": [(44, 104, 178), (72, 134, 200), (124, 176, 220), (184, 214, 232)],
+    "ufo-attack": [(60, 112, 170), (92, 142, 196), (150, 186, 214), (206, 222, 220)],
+    "inferno": [(70, 26, 22), (122, 44, 24), (186, 80, 30), (236, 150, 60)],
+    "ashfall": [(92, 80, 74), (128, 106, 90), (170, 132, 100), (210, 164, 112)],
+    "spectral": [(146, 160, 156), (166, 180, 174), (186, 198, 190), (204, 214, 204)],
 }
 _SKY_NIGHT = {
     "clear": [(4, 7, 20), (10, 16, 36), (20, 30, 56), (38, 50, 78)],
@@ -120,6 +158,11 @@ _SKY_NIGHT = {
     "thunderstorm": [(8, 8, 16), (14, 14, 24), (22, 22, 34), (34, 34, 48)],
     "snow": [(36, 36, 44), (48, 46, 54), (64, 60, 66), (86, 80, 82)],
     "windy": [(4, 8, 22), (10, 18, 38), (22, 32, 58), (40, 52, 80)],
+    "meteors": [(2, 4, 16), (8, 12, 32), (18, 24, 52), (34, 42, 72)],
+    "ufo-attack": [(4, 6, 18), (10, 14, 34), (20, 26, 50), (34, 44, 66)],
+    "inferno": [(18, 4, 6), (40, 8, 8), (84, 18, 10), (150, 40, 14)],
+    "ashfall": [(14, 8, 10), (30, 14, 14), (62, 24, 16), (116, 42, 20)],
+    "spectral": [(6, 18, 20), (10, 30, 30), (18, 46, 42), (30, 66, 56)],
 }
 
 _LIGHT_DAY = {
@@ -128,6 +171,9 @@ _LIGHT_DAY = {
     "drizzle": (0.74, 0.76, 0.79), "rain": (0.62, 0.65, 0.69),
     "thunderstorm": (0.44, 0.46, 0.52), "snow": (0.86, 0.87, 0.90),
     "windy": (1.0, 0.98, 0.94),
+    "meteors": (1.0, 0.96, 0.90), "ufo-attack": (0.96, 0.98, 0.94),
+    "inferno": (1.0, 0.62, 0.46), "ashfall": (0.86, 0.72, 0.60),
+    "spectral": (0.82, 0.88, 0.86),
 }
 _LIGHT_NIGHT = {
     "clear": (0.30, 0.34, 0.46), "partly-cloudy": (0.29, 0.32, 0.43),
@@ -135,6 +181,9 @@ _LIGHT_NIGHT = {
     "drizzle": (0.27, 0.27, 0.30), "rain": (0.24, 0.24, 0.28),
     "thunderstorm": (0.19, 0.19, 0.24), "snow": (0.40, 0.39, 0.42),
     "windy": (0.30, 0.34, 0.46),
+    "meteors": (0.32, 0.34, 0.46), "ufo-attack": (0.30, 0.36, 0.42),
+    "inferno": (0.66, 0.30, 0.20), "ashfall": (0.46, 0.24, 0.18),
+    "spectral": (0.22, 0.34, 0.32),
 }
 
 # Deep water tint, mixed with the sky it reflects.
@@ -143,8 +192,9 @@ _DEEP_NIGHT = (3, 9, 16)
 
 
 def look(cond: Condition, night: bool) -> Look:
-    sky = (_SKY_NIGHT if night else _SKY_DAY)[cond.name]
-    light = (_LIGHT_NIGHT if night else _LIGHT_DAY)[cond.name]
+    key = cond.palette or cond.name
+    sky = (_SKY_NIGHT if night else _SKY_DAY)[key]
+    light = (_LIGHT_NIGHT if night else _LIGHT_DAY)[key]
     deep = _DEEP_NIGHT if night else _DEEP_DAY
     hz = sky[-1]
 

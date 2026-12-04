@@ -40,7 +40,17 @@ type WeatherIdle struct {
 	IntervalMinutes int `json:"interval_minutes"`
 	// HoldMinutes the loop stays off the panel after another write. Default 5.
 	HoldMinutes int `json:"hold_minutes"`
+	// SpecialChance is the probability (0..1) that a scheduled check shows a
+	// random special (meteors, ufo-attack, ...) instead of the weather.
+	// Omitted means DefaultSpecialChance; 0 turns it off.
+	SpecialChance *float64 `json:"special_chance"`
+	// SpecialMinutes a random special stays up. Default 30.
+	SpecialMinutes int `json:"special_minutes"`
 }
+
+// DefaultSpecialChance is the random-special probability per check when the
+// config omits it: about once every 2-3 days at a 15-minute interval.
+const DefaultSpecialChance = 0.005
 
 // Load reads and validates a config file. DISPLAYS_API_TOKEN overrides the
 // token from the file, so the value can come from a Secret instead.
@@ -89,6 +99,16 @@ func Load(path string) (*File, error) {
 		}
 		if wi.HoldMinutes <= 0 {
 			wi.HoldMinutes = 5
+		}
+		if wi.SpecialChance == nil {
+			c := DefaultSpecialChance
+			wi.SpecialChance = &c
+		}
+		if *wi.SpecialChance < 0 || *wi.SpecialChance > 1 {
+			return nil, fmt.Errorf("config: weather_idle.special_chance %v must be between 0 and 1", *wi.SpecialChance)
+		}
+		if wi.SpecialMinutes <= 0 {
+			wi.SpecialMinutes = 30
 		}
 	}
 	return &f, nil

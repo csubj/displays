@@ -62,7 +62,7 @@ offending value so a bad release never reaches a pod restart loop.
 {{- $cfg := dict "listen" ":8080" "devices" $devices -}}
 {{- with .Values.weatherIdle -}}
 {{- if .enabled -}}
-{{- $_ := set $cfg "weather_idle" (dict "device" .device "latitude" .latitude "longitude" .longitude "interval_minutes" (int .intervalMinutes) "hold_minutes" (int .holdMinutes)) -}}
+{{- $_ := set $cfg "weather_idle" (dict "device" .device "latitude" .latitude "longitude" .longitude "interval_minutes" (int .intervalMinutes) "hold_minutes" (int .holdMinutes) "special_chance" (.specialChance | default 0.0 | float64) "special_minutes" (int (.specialMinutes | default 30))) -}}
 {{- end -}}
 {{- end -}}
 {{- toPrettyJson $cfg -}}
