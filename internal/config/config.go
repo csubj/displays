@@ -98,6 +98,9 @@ type WeatherIdle struct {
 	SpecialChance *float64 `json:"special_chance"`
 	// SpecialMinutes a random special stays up. Default 30.
 	SpecialMinutes int `json:"special_minutes"`
+	// Holidays shows the set's dated holiday loops (christmas, halloween, ...)
+	// for the whole local day instead of the weather. Omitted means true.
+	Holidays *bool `json:"holidays"`
 }
 
 // DefaultSpecialChance is the random-special probability per check when the
@@ -161,6 +164,10 @@ func Load(path string) (*File, error) {
 		}
 		if wi.SpecialMinutes <= 0 {
 			wi.SpecialMinutes = 30
+		}
+		if wi.Holidays == nil {
+			on := true
+			wi.Holidays = &on
 		}
 	}
 	if err := f.validateBusBoards(seen); err != nil {

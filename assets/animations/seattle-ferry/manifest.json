@@ -1,6 +1,6 @@
 {
   "set": "seattle-ferry",
-  "description": "WSF ferry crossing Elliott Bay, one loop per weather condition and time of day; manual conditions are shown only when triggered",
+  "description": "WSF ferry crossing Elliott Bay, one loop per weather condition and time of day; manual conditions are shown only when triggered, holidays for the whole day of their dates",
   "width": 64,
   "height": 64,
   "frames": 40,
@@ -208,6 +208,119 @@
       "variants": {
         "day": "frog-rain-day.gif",
         "night": "frog-rain-night.gif"
+      }
+    },
+    {
+      "name": "new-year",
+      "label": "New Year",
+      "wmo_codes": [],
+      "dates": [
+        "12-31",
+        "01-01"
+      ],
+      "variants": {
+        "day": "new-year-day.gif",
+        "night": "new-year-night.gif"
+      }
+    },
+    {
+      "name": "lunar-new-year",
+      "label": "Lunar New Year",
+      "wmo_codes": [],
+      "dates": [
+        "2025-01-29",
+        "2026-02-17",
+        "2027-02-06",
+        "2028-01-26",
+        "2029-02-13",
+        "2030-02-03",
+        "2031-01-23",
+        "2032-02-11",
+        "2033-01-31",
+        "2034-02-19",
+        "2035-02-08",
+        "2036-01-28",
+        "2037-02-15",
+        "2038-02-04",
+        "2039-01-24",
+        "2040-02-12"
+      ],
+      "variants": {
+        "day": "lunar-new-year-day.gif",
+        "night": "lunar-new-year-night.gif"
+      }
+    },
+    {
+      "name": "valentines",
+      "label": "Valentine's Day",
+      "wmo_codes": [],
+      "dates": [
+        "02-14"
+      ],
+      "variants": {
+        "day": "valentines-day.gif",
+        "night": "valentines-night.gif"
+      }
+    },
+    {
+      "name": "st-patricks",
+      "label": "St. Patrick's Day",
+      "wmo_codes": [],
+      "dates": [
+        "03-17"
+      ],
+      "variants": {
+        "day": "st-patricks-day.gif",
+        "night": "st-patricks-night.gif"
+      }
+    },
+    {
+      "name": "pride",
+      "label": "Pride",
+      "wmo_codes": [],
+      "dates": [
+        "06-last-sun"
+      ],
+      "variants": {
+        "day": "pride-day.gif",
+        "night": "pride-night.gif"
+      }
+    },
+    {
+      "name": "independence-day",
+      "label": "Fourth of July",
+      "wmo_codes": [],
+      "dates": [
+        "07-04"
+      ],
+      "variants": {
+        "day": "independence-day-day.gif",
+        "night": "independence-day-night.gif"
+      }
+    },
+    {
+      "name": "halloween",
+      "label": "Halloween",
+      "wmo_codes": [],
+      "dates": [
+        "10-31"
+      ],
+      "variants": {
+        "day": "halloween-day.gif",
+        "night": "halloween-night.gif"
+      }
+    },
+    {
+      "name": "christmas",
+      "label": "Christmas",
+      "wmo_codes": [],
+      "dates": [
+        "12-24",
+        "12-25"
+      ],
+      "variants": {
+        "day": "christmas-day.gif",
+        "night": "christmas-night.gif"
       }
     }
   ]

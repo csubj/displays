@@ -15,7 +15,7 @@ func TestCurrent(t *testing.T) {
 			t.Errorf("query %s", r.URL.RawQuery)
 		}
 		// 2026-12-03 Seattle: sunrise 07:42 PST (15:42Z), sunset 16:18 PST (00:18Z next day)
-		_, _ = w.Write([]byte(`{"current":{"time":1796342400,"weather_code":63,"wind_speed_10m":12.5,"is_day":0},
+		_, _ = w.Write([]byte(`{"utc_offset_seconds":-28800,"timezone_abbreviation":"PST","current":{"time":1796342400,"weather_code":63,"wind_speed_10m":12.5,"is_day":0},
 			"daily":{"time":[1796198400,1796284800,1796371200],
 			"sunrise":[1796226060,1796312520,1796398980],"sunset":[1796256960,1796343480,1796429880]}}`))
 	}))
@@ -28,6 +28,12 @@ func TestCurrent(t *testing.T) {
 	}
 	if got.WMOCode != 63 || got.WindKPH != 12.5 || got.IsDay || len(got.Sun) != 3 {
 		t.Fatalf("got %+v", got)
+	}
+	if got.Zone == nil {
+		t.Fatal("no zone from utc_offset_seconds")
+	}
+	if local := got.Time.In(got.Zone); local.Hour() != 16 || local.Day() != 3 {
+		t.Fatalf("local time %v, want 2026-12-03 16:00 PST", local)
 	}
 	rise, set := got.Sun[1].Rise, got.Sun[1].Set
 	cases := []struct {
