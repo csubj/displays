@@ -37,6 +37,9 @@ weatherIdle:
   specialChance: 0.005
   # How long a random special stays up.
   specialMinutes: 30
+  # Show the holiday loops (christmas, halloween, independence-day, ...) for
+  # the whole local day on their dates instead of the weather.
+  holidays: true
 
 # OneBusAway client for bus boards. The API key is read from an existing
 # Secret (never rendered by this chart) into DISPLAYS_TRANSIT_KEY; request a

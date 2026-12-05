@@ -213,7 +213,7 @@ loop matching the current weather on one panel:
 ```json
 "weather_idle": {"device": "pixoo-64", "latitude": 47.6062, "longitude": -122.3321,
                  "interval_minutes": 15, "hold_minutes": 5,
-                 "special_chance": 0.005, "special_minutes": 30}
+                 "special_chance": 0.005, "special_minutes": 30, "holidays": true}
 ```
 
 Every `interval_minutes` (default 15) it reads `weather_code` and
@@ -269,6 +269,39 @@ A trigger paints at once, even during a hold, and stays the idle image until it
 expires. Other API writes still pause it for `hold_minutes`, and it comes back
 afterwards if it hasn't expired. The art lives in
 `tools/pixelframes/scenes/specials.py`; `make animations` regenerates it.
+
+#### Holidays (all day and all night)
+
+The ferry set also has eight holiday conditions. On a matching day they replace
+the weather from local midnight to midnight, still split into a day loop and a
+night loop at the real sunrise and sunset:
+
+| condition | dates | day | night |
+|---|---|---|---|
+| `new-year` | Dec 31, Jan 1 | ship dressed in flags, confetti, balloons | fireworks off the Space Needle and over the bay, gold-lit Needle |
+| `lunar-new-year` | per-year table, 2025-2040 | red lanterns along the cabin, red/gold flags, firecrackers | glowing lanterns, red and gold fireworks |
+| `valentines` | Feb 14 | pink sky, hearts rising off the deck | heart-shaped moon, pink deck lights |
+| `st-patricks` | Mar 17 | Elliott Bay dyed green, rainbow with a pot of gold, shamrocks | green bay, green-lit Needle |
+| `pride` | last Sunday in June (Seattle Pride Parade) | rainbow over the bay, Pride flag, rainbow flags | rainbow searchlights, rainbow Needle and deck lights |
+| `independence-day` | Jul 4 | US flag, bunting, ship dressed in flags | red, white and blue fireworks reflected in the bay |
+| `halloween` | Oct 31 | amber dusk, bats, jack-o'-lanterns on the decks | orange full moon with a witch crossing it, glowing jack-o'-lanterns |
+| `christmas` | Dec 24, Dec 25 | snow, a decorated tree, wreath, string lights | the Christmas Ship: lit outline, light lines to the masts, lit tree and star |
+
+The dates live in `manifest.json` (`"dates"`), so adding a holiday needs no Go
+change. A date is `MM-DD` (every year), `YYYY-MM-DD` (one year),
+`MM-N-DOW` (`11-4-thu`) or `MM-last-DOW` (`06-last-sun`); when two holidays
+match one day, the first in the manifest wins. The local day is the
+location's: displayd takes the UTC offset from the Open-Meteo reading (and the
+pod's zone before the first reading), and wakes at local midnight so a
+holiday starts and ends on time. A holiday paints even if the weather API is
+down.
+
+A triggered special still shows over a holiday and gives the panel back to it
+when it ends; no random special is rolled on a holiday. Holidays can be
+triggered like specials to preview them (`{"condition":"christmas"}`).
+`GET .../idle` reports `holiday` (today's) and `holidays` (all of them).
+`"holidays": false` in `weather_idle` (Helm: `weatherIdle.holidays`) turns
+them off. The art lives in `tools/pixelframes/scenes/holidays.py`.
 
 ### Bus board
 

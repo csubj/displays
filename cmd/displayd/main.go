@@ -83,6 +83,7 @@ func run() error {
 
 			SpecialChance:   *wi.SpecialChance,
 			SpecialDuration: time.Duration(wi.SpecialMinutes) * time.Minute,
+			Holidays:        *wi.Holidays,
 		}
 		api.OnWrite = idleLoop.NoteWrite
 		api.Idle = map[string]httpapi.IdleController{wi.Device: idleLoop}
@@ -113,7 +114,7 @@ func run() error {
 
 	if idleLoop != nil {
 		log.Info("weather idle loop enabled", "device", idleLoop.Device, "interval", idleLoop.Interval,
-			"special_chance", idleLoop.SpecialChance)
+			"special_chance", idleLoop.SpecialChance, "holidays", idleLoop.Holidays)
 		go idleLoop.Run(ctx)
 	}
 

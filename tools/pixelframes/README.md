@@ -51,6 +51,8 @@ scenes/__init__.py    scene registry
 scenes/weather.py     the weather conditions and the light each one implies
 scenes/sound.py       Elliott Bay backdrop: sky, skyline, water, rain/snow/fog
 scenes/ferry.py       WSF Olympic-class ferry; registers one scene per variant
+scenes/specials.py    trigger-only specials (meteors, kraken, ...)
+scenes/holidays.py    holiday dressings (fireworks, lights, flags, ...)
 scenes/ferry_34.py    Seattle ferry, 3/4 view (oblique camera, perspective)
 scenes/puget.py       storm backdrop used by the 3/4 scene
 ```
@@ -100,6 +102,13 @@ each one covers:
 | `thunderstorm` | 95-99 | storm deck, rain shafts, downpour, lightning strike |
 | `snow` | 71-77, 85, 86 | falling snow, snow on decks and roofs |
 | `windy` | none (wind >= `windy_kph`) | racing clouds, whitecaps, more roll |
+
+The set also holds trigger-only specials (`scenes/specials.py`) and dated
+holidays (`scenes/holidays.py`: `new-year`, `lunar-new-year`, `valentines`,
+`st-patricks`, `pride`, `independence-day`, `halloween`, `christmas`). A
+holiday is a `Condition` with `holiday=` (its effect) and `dates=` (written to
+the manifest as `"dates"`; see the main README for the syntax). Lunar New Year
+lists one date per year through 2040 in `LUNAR_NEW_YEAR`.
 
 Scene names are `seattle-ferry-<condition>-<day|night>`. Add a condition by
 adding a `Condition` and its sky/light entries in `scenes/weather.py`, then run

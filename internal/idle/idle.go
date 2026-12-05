@@ -21,6 +21,14 @@
 //
 // With SpecialChance > 0, each scheduled tick (not the sunrise/sunset wake-ups)
 // has that probability of starting a random special for SpecialDuration.
+//
+// With Holidays set, a dated holiday condition of the set (christmas,
+// independence-day, ...) replaces the forecast for the whole local calendar
+// day, still split into its day and night loops. Only an explicit Trigger
+// shows over it, and no random special is rolled on a holiday. The local day
+// is the location's (the weather reading's UTC offset), or the process's
+// local zone before the first reading, and Run also wakes at local midnight
+// so a holiday starts and ends on time.
 package idle
 
 import (
@@ -71,6 +79,8 @@ type Loop struct {
 	SpecialDuration time.Duration
 	// Rand returns a float in [0,1); default math/rand/v2.Float64. For tests.
 	Rand func() float64
+	// Holidays turns on the dated holiday conditions of the set.
+	Holidays bool
 
 	// Gate, when set, runs every upload. The panel arbiter uses it to keep
 	// the loop off the panel while a bus session owns it (the upload is then
@@ -104,6 +114,10 @@ type Status struct {
 	NextSunEvent *time.Time `json:"next_sun_event,omitempty"`
 	HeldUntil    *time.Time `json:"held_until,omitempty"`
 	Specials     []string   `json:"specials"`
+	// Holiday is today's holiday (local day at the location), shown unless a
+	// special is up. Holidays lists every holiday condition when enabled.
+	Holiday  string   `json:"holiday,omitempty"`
+	Holidays []string `json:"holidays,omitempty"`
 }
 
 // NoteWrite records that something other than the loop wrote to a device.
@@ -130,7 +144,8 @@ func (l *Loop) now() time.Time {
 const sunWakeSlack = 5 * time.Second
 
 // Run ticks immediately and then every Interval until ctx ends. Between
-// ticks it also wakes at the next sunrise or sunset to switch day/night.
+// ticks it also wakes at the next sunrise or sunset to switch day/night, and
+// at local midnight when holidays are on.
 func (l *Loop) Run(ctx context.Context) {
 	next := l.now()
 	timer := time.NewTimer(0)
@@ -152,6 +167,9 @@ func (l *Loop) Run(ctx context.Context) {
 		if sun, ok := l.nextSunEvent(l.now()); ok && sun.Add(sunWakeSlack).Before(wake) {
 			wake = sun.Add(sunWakeSlack)
 		}
+		if mid, ok := l.nextMidnight(l.now()); ok && mid.Add(sunWakeSlack).Before(wake) {
+			wake = mid.Add(sunWakeSlack)
+		}
 		timer.Reset(max(time.Until(wake), time.Second))
 	}
 }
@@ -166,8 +184,20 @@ func (l *Loop) nextSunEvent(at time.Time) (time.Time, bool) {
 	return r.NextTransition(at)
 }
 
-// SunTick is the sunrise/sunset wake-up: a refresh that only uploads if the
-// day/night variant changed, and never rolls a random special.
+// nextMidnight is the start of the next local day, when holidays are on.
+func (l *Loop) nextMidnight(at time.Time) (time.Time, bool) {
+	if !l.Holidays || len(l.Set.Holidays()) == 0 {
+		return time.Time{}, false
+	}
+	l.mu.Lock()
+	local := l.localLocked(at)
+	l.mu.Unlock()
+	y, m, d := local.Date()
+	return time.Date(y, m, d+1, 0, 0, 0, 0, local.Location()), true
+}
+
+// SunTick is the sunrise/sunset (and midnight) wake-up: a refresh that only
+// uploads if the variant changed, and never rolls a random special.
 func (l *Loop) SunTick(ctx context.Context) string {
 	return l.tick(ctx, false)
 }
@@ -276,6 +306,10 @@ func (l *Loop) Status() Status {
 	defer l.mu.Unlock()
 	st := Status{Device: l.Device, Showing: l.showing, Specials: l.Set.Manual()}
 	now := l.now()
+	if l.Holidays {
+		st.Holidays = l.Set.Holidays()
+		st.Holiday = l.holidayLocked(now)
+	}
 	if l.special != "" && now.Before(l.specialEnd) {
 		st.Special = l.special
 		end := l.specialEnd
@@ -312,12 +346,15 @@ func (l *Loop) refresh(ctx context.Context, force bool) (string, error) {
 		l.reading = &w
 	}
 	tod := l.timeOfDayLocked(l.now())
+	holiday := l.holidayLocked(l.now())
 	l.mu.Unlock()
 
 	var cond string
 	switch {
 	case special != "":
 		cond = special
+	case holiday != "":
+		cond = holiday
 	case werr != nil:
 		// No forecast: keep what is showing rather than guess.
 		return "", fmt.Errorf("weather: %w", werr)
@@ -361,6 +398,7 @@ func (l *Loop) refresh(ctx context.Context, force bool) (string, error) {
 	}
 	l.mu.Unlock()
 	l.Log.Info("idle: showing loop", "device", l.Device, "variant", key, "special", special != "",
+		"holiday", holiday != "" && special == "",
 		"wmo", w.WMOCode, "wind_kph", w.WindKPH)
 	return key, nil
 }
@@ -383,6 +421,9 @@ func (l *Loop) rollSpecial() {
 	defer l.mu.Unlock()
 	now := l.now()
 	if l.special != "" && now.Before(l.specialEnd) {
+		return
+	}
+	if l.holidayLocked(now) != "" {
 		return
 	}
 	if rnd() >= l.SpecialChance {
@@ -418,4 +459,23 @@ func (l *Loop) timeOfDayLocked(at time.Time) animset.TimeOfDay {
 		return animset.Day
 	}
 	return animset.Night
+}
+
+// localLocked is `at` on the location's clock: the weather reading's zone, or
+// the process's local zone before any reading. Callers hold l.mu.
+func (l *Loop) localLocked(at time.Time) time.Time {
+	if l.reading != nil && l.reading.Zone != nil {
+		return at.In(l.reading.Zone)
+	}
+	return at.In(time.Local)
+}
+
+// holidayLocked is the holiday of the local day at `at`, or "" when there is
+// none or holidays are off. Callers hold l.mu.
+func (l *Loop) holidayLocked(at time.Time) string {
+	if !l.Holidays {
+		return ""
+	}
+	h, _ := l.Set.HolidayOn(l.localLocked(at))
+	return h
 }

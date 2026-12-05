@@ -32,6 +32,10 @@ type Current struct {
 	// Sun holds sunrise/sunset for yesterday, today and tomorrow (local days at
 	// the location), ascending.
 	Sun []Sun
+	// Zone is the location's local time zone (Open-Meteo utc_offset_seconds
+	// and timezone_abbreviation with timezone=auto), for local calendar days.
+	// Nil when the response did not carry it.
+	Zone *time.Location
 }
 
 // DayAt reports whether t falls between a sunrise and the following sunset.
@@ -102,7 +106,9 @@ func (c *Client) Current(ctx context.Context) (Current, error) {
 		return Current{}, fmt.Errorf("weather: open-meteo returned %s", resp.Status)
 	}
 	var body struct {
-		Current *struct {
+		UTCOffset *int   `json:"utc_offset_seconds"`
+		ZoneAbbr  string `json:"timezone_abbreviation"`
+		Current   *struct {
 			Time        int64   `json:"time"`
 			WeatherCode *int    `json:"weather_code"`
 			WindSpeed   float64 `json:"wind_speed_10m"`
@@ -121,6 +127,9 @@ func (c *Client) Current(ctx context.Context) (Current, error) {
 	}
 	out := Current{WMOCode: *body.Current.WeatherCode, WindKPH: body.Current.WindSpeed,
 		IsDay: body.Current.IsDay == 1, Time: time.Unix(body.Current.Time, 0)}
+	if body.UTCOffset != nil {
+		out.Zone = time.FixedZone(body.ZoneAbbr, *body.UTCOffset)
+	}
 	// Polar day/night rows can be missing or equal; keep only real pairs.
 	for i := 0; i < len(body.Daily.Sunrise) && i < len(body.Daily.Sunset); i++ {
 		r, s := time.Unix(body.Daily.Sunrise[i], 0), time.Unix(body.Daily.Sunset[i], 0)

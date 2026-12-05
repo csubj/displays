@@ -52,7 +52,7 @@ def render_one(job):
 def build_manifest(frames_total: int, delay_ms: int) -> dict:
     return {
         "set": SET_NAME,
-        "description": "WSF ferry crossing Elliott Bay, one loop per weather condition and time of day; manual conditions are shown only when triggered",
+        "description": "WSF ferry crossing Elliott Bay, one loop per weather condition and time of day; manual conditions are shown only when triggered, holidays for the whole day of their dates",
         "width": 64,
         "height": 64,
         "frames": frames_total,
@@ -66,6 +66,7 @@ def build_manifest(frames_total: int, delay_ms: int) -> dict:
                 "label": c.label,
                 "wmo_codes": list(c.wmo),
                 **({"manual": True} if c.manual else {}),
+                **({"dates": list(c.dates)} if c.dates else {}),
                 "variants": {
                     "day": file_name(c.name, False),
                     "night": file_name(c.name, True),

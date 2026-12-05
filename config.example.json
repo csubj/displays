@@ -25,7 +25,8 @@
     "interval_minutes": 15,
     "hold_minutes": 5,
     "special_chance": 0.005,
-    "special_minutes": 30
+    "special_minutes": 30,
+    "holidays": true
   },
   "transit": {
     "base_url": "https://api.pugetsound.onebusaway.org",

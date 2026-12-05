@@ -23,6 +23,7 @@ import (
 	"io/fs"
 	"path"
 	"sort"
+	"time"
 
 	"github.com/csubj/displays/internal/device"
 )
@@ -58,7 +59,17 @@ type Condition struct {
 	// Manual conditions (meteors, ufo-attack, ...) are never chosen from a
 	// forecast; they are shown only when explicitly triggered.
 	Manual bool `json:"manual"`
+	// Dates makes a condition a holiday: on a matching local day it replaces
+	// the forecast for the whole day and night. See dateRule for the syntax.
+	// Holidays, like manual conditions, have no WMO codes.
+	Dates []string `json:"dates,omitempty"`
 }
+
+// Holiday reports whether the condition is a dated holiday.
+func (c Condition) Holiday() bool { return len(c.Dates) > 0 }
+
+// forecast reports whether a forecast reading may land on the condition.
+func (c Condition) forecast() bool { return !c.Manual && !c.Holiday() }
 
 // ErrUnknownCondition is returned for a condition the set has no variant for.
 var ErrUnknownCondition = errors.New("unknown condition")
@@ -71,6 +82,7 @@ type Set struct {
 	byName   map[string]Condition
 	byWMO    map[int]string
 	windy    map[string]bool
+	dates    map[string][]dateRule
 }
 
 // Load reads dir/manifest.json from fsys and checks that every variant it
@@ -86,7 +98,8 @@ func Load(fsys fs.FS, dir string) (*Set, error) {
 		return nil, fmt.Errorf("animset: %s/manifest.json: %w", dir, err)
 	}
 	s := &Set{fsys: fsys, dir: dir, manifest: m,
-		byName: map[string]Condition{}, byWMO: map[int]string{}, windy: map[string]bool{}}
+		byName: map[string]Condition{}, byWMO: map[int]string{}, windy: map[string]bool{},
+		dates: map[string][]dateRule{}}
 	for _, c := range m.Conditions {
 		if c.Name == "" {
 			return nil, fmt.Errorf("animset: %s: condition with no name", dir)
@@ -106,6 +119,18 @@ func Load(fsys fs.FS, dir string) (*Set, error) {
 		if c.Manual && len(c.WMOCodes) > 0 {
 			return nil, fmt.Errorf("animset: %s: manual condition %q must not list WMO codes", dir, c.Name)
 		}
+		if c.Holiday() {
+			if c.Manual || len(c.WMOCodes) > 0 {
+				return nil, fmt.Errorf("animset: %s: holiday %q must be neither manual nor list WMO codes", dir, c.Name)
+			}
+			for _, d := range c.Dates {
+				r, err := parseDateRule(d)
+				if err != nil {
+					return nil, fmt.Errorf("animset: %s: holiday %q: %w", dir, c.Name, err)
+				}
+				s.dates[c.Name] = append(s.dates[c.Name], r)
+			}
+		}
 		for _, code := range c.WMOCodes {
 			if prev, dup := s.byWMO[code]; dup {
 				return nil, fmt.Errorf("animset: %s: WMO code %d maps to both %q and %q", dir, code, prev, c.Name)
@@ -114,17 +139,17 @@ func Load(fsys fs.FS, dir string) (*Set, error) {
 		}
 		s.byName[c.Name] = c
 	}
-	if c, ok := s.byName[m.DefaultCondition]; !ok || c.Manual {
+	if c, ok := s.byName[m.DefaultCondition]; !ok || !c.forecast() {
 		return nil, fmt.Errorf("animset: %s: default condition %q is not a forecast condition in the set", dir, m.DefaultCondition)
 	}
 	for _, name := range m.WindyOverrides {
-		if c, ok := s.byName[name]; !ok || c.Manual {
+		if c, ok := s.byName[name]; !ok || !c.forecast() {
 			return nil, fmt.Errorf("animset: %s: windy override %q is not a forecast condition in the set", dir, name)
 		}
 		s.windy[name] = true
 	}
 	if len(s.windy) > 0 {
-		if c, ok := s.byName["windy"]; !ok || c.Manual {
+		if c, ok := s.byName["windy"]; !ok || !c.forecast() {
 			return nil, fmt.Errorf("animset: %s: windy_overrides set but no \"windy\" condition", dir)
 		}
 	}
@@ -169,6 +194,31 @@ func (s *Set) Manual() []string {
 func (s *Set) IsManual(condition string) bool {
 	c, ok := s.byName[condition]
 	return ok && c.Manual
+}
+
+// Holidays lists the dated holiday conditions, in manifest order.
+func (s *Set) Holidays() []string {
+	var out []string
+	for _, c := range s.manifest.Conditions {
+		if c.Holiday() {
+			out = append(out, c.Name)
+		}
+	}
+	return out
+}
+
+// HolidayOn returns the holiday whose dates match the calendar day of t (in
+// t's location). When two match, the first in manifest order wins.
+func (s *Set) HolidayOn(t time.Time) (string, bool) {
+	y, m, d := t.Date()
+	for _, c := range s.manifest.Conditions {
+		for _, r := range s.dates[c.Name] {
+			if r.matches(y, m, d) {
+				return c.Name, true
+			}
+		}
+	}
+	return "", false
 }
 
 // Has reports whether the set has a condition of that name.

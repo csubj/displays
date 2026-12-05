@@ -66,7 +66,8 @@ func TestExampleConfigLoads(t *testing.T) {
 	}
 	if len(cfg.Devices) != 2 || cfg.WeatherIdle == nil || cfg.WeatherIdle.Device != "pixoo-64" ||
 		cfg.WeatherIdle.IntervalMinutes != 15 || cfg.WeatherIdle.SpecialChance == nil ||
-		*cfg.WeatherIdle.SpecialChance != 0.005 || cfg.WeatherIdle.SpecialMinutes != 30 {
+		*cfg.WeatherIdle.SpecialChance != 0.005 || cfg.WeatherIdle.SpecialMinutes != 30 ||
+		cfg.WeatherIdle.Holidays == nil || !*cfg.WeatherIdle.Holidays {
 		t.Fatalf("unexpected config %+v", cfg)
 	}
 	home, ok := cfg.BusBoard("home")

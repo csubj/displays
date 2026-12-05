@@ -44,6 +44,12 @@ class Condition:
     # names the effect in scenes/specials.py.
     special: str = ""
     palette: str = ""      # sky/light palette key, default `name`
+    # Holiday conditions: no WMO code; displayd shows one for the whole local
+    # day on every date that matches `dates` (MM-DD, YYYY-MM-DD, MM-N-DOW or
+    # MM-last-DOW; see internal/animset/dates.go). `holiday` names the effect
+    # in scenes/holidays.py.
+    holiday: str = ""
+    dates: tuple[str, ...] = field(default_factory=tuple)
 
     @property
     def manual(self) -> bool:
@@ -95,7 +101,45 @@ SPECIALS: list[Condition] = [
               wind=0.25, special="frog-rain", palette="drizzle"),
 ]
 
-ALL_CONDITIONS: list[Condition] = CONDITIONS + SPECIALS
+# Lunar New Year has no fixed Gregorian rule, so it lists each year's date
+# (Hong Kong Observatory / lunarkanji.com tables). Extend it before 2041.
+LUNAR_NEW_YEAR = (
+    "2025-01-29", "2026-02-17", "2027-02-06", "2028-01-26", "2029-02-13", "2030-02-03",
+    "2031-01-23", "2032-02-11", "2033-01-31", "2034-02-19", "2035-02-08", "2036-01-28",
+    "2037-02-15", "2038-02-04", "2039-01-24", "2040-02-12",
+)
+
+# Holidays that suit a ferry on Elliott Bay: fireworks over the water, a ship
+# dressed in flags or lights, the Christmas Ships. Each one is the idle image
+# for the whole day and night of its dates. Manifest order breaks ties.
+HOLIDAYS: list[Condition] = [
+    Condition("new-year", "New Year", "none", celestial=True, rainier=True,
+              haze=0.2, wind=0.15, holiday="new-year", palette="clear",
+              dates=("12-31", "01-01")),
+    Condition("lunar-new-year", "Lunar New Year", "none", celestial=True,
+              rainier=True, haze=0.22, wind=0.15, holiday="lunar-new-year",
+              palette="clear", dates=LUNAR_NEW_YEAR),
+    Condition("valentines", "Valentine's Day", "cumulus", cover=0.3, haze=0.22,
+              wind=0.15, holiday="valentines", palette="valentine",
+              dates=("02-14",)),
+    Condition("st-patricks", "St. Patrick's Day", "cumulus", cover=0.4,
+              celestial=True, rainier=True, haze=0.24, wind=0.25,
+              holiday="st-patricks", palette="partly-cloudy", dates=("03-17",)),
+    # Seattle Pride Parade: the last Sunday in June.
+    Condition("pride", "Pride", "cumulus", cover=0.3, celestial=True,
+              rainier=True, haze=0.2, wind=0.2, holiday="pride",
+              palette="partly-cloudy", dates=("06-last-sun",)),
+    Condition("independence-day", "Fourth of July", "none", celestial=True,
+              rainier=True, haze=0.2, wind=0.2, holiday="independence-day",
+              palette="clear", dates=("07-04",)),
+    Condition("halloween", "Halloween", "none", fog=0.15, haze=0.35, wind=0.1,
+              holiday="halloween", palette="halloween", dates=("10-31",)),
+    Condition("christmas", "Christmas", "overcast", cover=1.0, precip="snow",
+              haze=0.4, wind=0.1, holiday="christmas", palette="snow",
+              dates=("12-24", "12-25")),
+]
+
+ALL_CONDITIONS: list[Condition] = CONDITIONS + SPECIALS + HOLIDAYS
 BY_NAME = {c.name: c for c in ALL_CONDITIONS}
 
 
@@ -147,6 +191,8 @@ _SKY_DAY = {
     "inferno": [(70, 26, 22), (122, 44, 24), (186, 80, 30), (236, 150, 60)],
     "ashfall": [(92, 80, 74), (128, 106, 90), (170, 132, 100), (210, 164, 112)],
     "spectral": [(146, 160, 156), (166, 180, 174), (186, 198, 190), (204, 214, 204)],
+    "valentine": [(116, 132, 196), (176, 156, 206), (232, 176, 204), (250, 208, 214)],
+    "halloween": [(84, 70, 120), (140, 90, 120), (206, 120, 90), (246, 168, 92)],
 }
 _SKY_NIGHT = {
     "clear": [(4, 7, 20), (10, 16, 36), (20, 30, 56), (38, 50, 78)],
@@ -163,6 +209,8 @@ _SKY_NIGHT = {
     "inferno": [(18, 4, 6), (40, 8, 8), (84, 18, 10), (150, 40, 14)],
     "ashfall": [(14, 8, 10), (30, 14, 14), (62, 24, 16), (116, 42, 20)],
     "spectral": [(6, 18, 20), (10, 30, 30), (18, 46, 42), (30, 66, 56)],
+    "valentine": [(14, 6, 30), (30, 10, 46), (58, 18, 64), (92, 34, 82)],
+    "halloween": [(10, 4, 22), (24, 8, 40), (46, 16, 54), (84, 34, 50)],
 }
 
 _LIGHT_DAY = {
@@ -174,6 +222,7 @@ _LIGHT_DAY = {
     "meteors": (1.0, 0.96, 0.90), "ufo-attack": (0.96, 0.98, 0.94),
     "inferno": (1.0, 0.62, 0.46), "ashfall": (0.86, 0.72, 0.60),
     "spectral": (0.82, 0.88, 0.86),
+    "valentine": (1.0, 0.92, 0.94), "halloween": (0.92, 0.78, 0.66),
 }
 _LIGHT_NIGHT = {
     "clear": (0.30, 0.34, 0.46), "partly-cloudy": (0.29, 0.32, 0.43),
@@ -184,6 +233,7 @@ _LIGHT_NIGHT = {
     "meteors": (0.32, 0.34, 0.46), "ufo-attack": (0.30, 0.36, 0.42),
     "inferno": (0.66, 0.30, 0.20), "ashfall": (0.46, 0.24, 0.18),
     "spectral": (0.22, 0.34, 0.32),
+    "valentine": (0.32, 0.24, 0.38), "halloween": (0.36, 0.26, 0.30),
 }
 
 # Deep water tint, mixed with the sky it reflects.

@@ -19,6 +19,7 @@ from __future__ import annotations
 import math
 
 from canvas import blend, fbm, loop_phase, loop_scroll, noise
+from scenes import holidays
 from scenes.sound import SHORE, WATER_TOP, wave_value
 
 
@@ -490,4 +491,7 @@ HOOKS = {
 
 
 def hook(lk, stage):
+    """The special or holiday effect for one draw stage, or None."""
+    if lk.cond.holiday:
+        return holidays.HOOKS.get(lk.cond.holiday, {}).get(stage)
     return HOOKS.get(lk.cond.special, {}).get(stage)

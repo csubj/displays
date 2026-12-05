@@ -2,6 +2,7 @@ package idle
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"testing"
@@ -253,4 +254,81 @@ func TestGateSkipsAndRepaint(t *testing.T) {
 	if st := l.Status(); st.Showing != "ufo-attack-day" || fr.uploads != 2 {
 		t.Fatalf("after repaint %+v uploads %d", st, fr.uploads)
 	}
+}
+
+func TestHolidays(t *testing.T) {
+	set, err := animset.Load(assets.Animations, assets.SeattleFerry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pst := time.FixedZone("PST", -8*3600)
+	// 23:30 PST on Dec 24 is already Dec 25 in UTC: the location's day counts.
+	now := time.Date(2026, 12, 23, 23, 30, 0, 0, pst)
+	w := &fakeWeather{cur: weather.Current{WMOCode: 3, IsDay: false, Zone: pst}}
+	fr := &fakeFramer{}
+	rolls := []float64{}
+	next := func() float64 { r := rolls[0]; rolls = rolls[1:]; return r }
+	l := &Loop{Device: "pixoo-64", Framer: fr, Set: set, Weather: w, Interval: 15 * time.Minute,
+		Hold: 5 * time.Minute, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Now: func() time.Time { return now }, Holidays: true, SpecialChance: 0.5, Rand: next}
+	ctx := context.Background()
+
+	rolls = []float64{0.9} // Dec 23: an ordinary day, the roll misses
+	if got := l.Tick(ctx); got != "cloudy-night" {
+		t.Fatalf("Dec 23 = %q", got)
+	}
+	if mid, ok := l.nextMidnight(now); !ok || !mid.Equal(time.Date(2026, 12, 24, 0, 0, 0, 0, pst)) {
+		t.Fatalf("next midnight = %v %v", mid, ok)
+	}
+	// The midnight wake-up flips to the holiday; no roll happens on a holiday
+	// (an empty rolls slice would panic).
+	now = time.Date(2026, 12, 24, 0, 0, 5, 0, pst)
+	if got := l.SunTick(ctx); got != "christmas-night" {
+		t.Fatalf("Dec 24 00:00 = %q", got)
+	}
+	w.cur.IsDay = true
+	if got := l.Tick(ctx); got != "christmas-day" {
+		t.Fatalf("Dec 24 day = %q", got)
+	}
+	if st := l.Status(); st.Holiday != "christmas" || len(st.Holidays) != 8 {
+		t.Fatalf("status %+v", st)
+	}
+	// A trigger still shows over the holiday, and the holiday comes back.
+	if key, _, err := l.Trigger(ctx, "kraken", 10*time.Minute); err != nil || key != "kraken-day" {
+		t.Fatalf("trigger = %q %v", key, err)
+	}
+	now = now.Add(11 * time.Minute)
+	if got := l.Tick(ctx); got != "christmas-day" {
+		t.Fatalf("after the special = %q", got)
+	}
+	// No weather: a holiday still paints.
+	l.Weather = failingWeather{}
+	l.NoteWrite("pixoo-64")
+	now = now.Add(6 * time.Minute)
+	if got := l.Tick(ctx); got != "christmas-day" {
+		t.Fatalf("holiday without weather = %q", got)
+	}
+	l.Weather = w
+	// Dec 26: back to the weather.
+	now = time.Date(2026, 12, 26, 9, 0, 0, 0, pst)
+	rolls = []float64{0.9}
+	if got := l.Tick(ctx); got != "cloudy-day" {
+		t.Fatalf("Dec 26 = %q", got)
+	}
+	// Holidays off: the forecast wins on the day itself.
+	l.Holidays = false
+	now = time.Date(2027, 7, 4, 12, 0, 0, 0, pst)
+	rolls = []float64{0.9}
+	if got := l.Tick(ctx); got != "cloudy-day" {
+		t.Fatalf("July 4 with holidays off = %q", got)
+	}
+	if _, ok := l.nextMidnight(now); ok {
+		t.Fatal("midnight wake-up with holidays off")
+	}
+}
+
+type failingWeather struct{}
+
+func (failingWeather) Current(context.Context) (weather.Current, error) {
+	return weather.Current{}, errors.New("offline")
 }
