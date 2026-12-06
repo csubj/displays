@@ -34,6 +34,7 @@ the single writer that owns the connection to each panel.
 | Clear and brightness | Dismiss the current message or blank the panel; set backlight 0-100. |
 | Animation upload | Raw RGB24 frames base64-encoded, paced, keyed by the id the panel hands out, with the panel's frame ceiling enforced before sending. |
 | GIF by URL | Hand the panel a URL it downloads and loops itself — a real animation without the frame ceiling or upload pacing. |
+| QR codes | Wi-Fi join codes, URLs and arbitrary text, contacts, phone numbers, SMS and email drafts, and map pins, rasterised to the panel's matrix. |
 | Probes | Read-only per-panel health checks (`?probe=1`) that prove the address still points at the expected device kind. |
 | Weather idle loop | Optional background loop that reads Open-Meteo (no API key), maps the reading to a bundled animation and repaints the panel, backing off after any API write. |
 | Animation asset set | Embedded manifest plus GIFs; a Go package turns a forecast reading into the loop to show, and never hard-codes file names. |
@@ -43,10 +44,10 @@ the single writer that owns the connection to each panel.
 
 ### Supported panels
 
-| Panel | Text | Clear | Brightness | Frames | GIF URL |
-| ----- | ---- | ----- | ---------- | ------ | ------- |
-| Divoom Pixoo-64 (vendor firmware) | yes | yes | yes | yes (≤40 frames) | yes |
-| Ulanzi TC002 / TC001 with Awtrix NG | yes | yes (dismiss) | yes | `501` | `501` |
+| Panel | Text | Clear | Brightness | Frames | GIF URL | QR |
+| ----- | ---- | ----- | ---------- | ------ | ------- | -- |
+| Divoom Pixoo-64 (vendor firmware) | yes | yes | yes | yes (≤40 frames) | yes | yes |
+| Ulanzi TC002 / TC001 with Awtrix NG | yes | yes (dismiss) | yes | `501` | `501` | `501` |
 
 Anything else is a driver away: the registry is a small interface, and the
 HTTP layer already reports `501` for operations a panel cannot do.
@@ -57,6 +58,8 @@ HTTP layer already reports `501` for operations a panel cannot do.
 - Animation: implemented for the Pixoo-64 over both paths — uploaded frames and
   a GIF URL the panel fetches and loops itself. Awtrix frames are not wired up
   yet (the TC002 driver returns `501` for both).
+- QR codes: implemented for the Pixoo-64 through the frame path. The panel has
+  no QR command; the symbol is rasterised here and uploaded as a frame.
 - Scheduling / event sources: not yet. Callers drive the API, apart from the
   optional weather idle loop.
 
@@ -90,6 +93,7 @@ When `DISPLAYS_API_TOKEN` is set, every `/v1` call needs
 | POST   | `/v1/devices/{name}/brightness`   | Set backlight 0-100                |
 | POST   | `/v1/devices/{name}/frames`       | Upload an animation (Pixoo only)   |
 | POST   | `/v1/devices/{name}/gif`          | Play a GIF the panel fetches (Pixoo only) |
+| POST   | `/v1/devices/{name}/qr`           | Draw a QR symbol (Pixoo only)      |
 
 ### Text
 
@@ -102,7 +106,8 @@ curl -sS -X POST http://displays.hcf/v1/devices/pixoo-64/text \
 Fields: `text` (required, ≤512 chars), `color` (`#RRGGBB`), `font`, `speed`
 (0-200, percent of the panel's own default scroll speed; 100 is default),
 `align` (`left`/`center`/`right`), `scroll`, `duration_seconds`, `repeat`,
-`stack`, `wakeup`, `icon`. Unknown fields are rejected so typos fail loudly.
+`stack`, `wakeup`, `icon`. `duration_seconds` also holds the weather idle loop
+off the panel for that long. Unknown fields are rejected so typos fail loudly.
 `stack`, `wakeup` and `icon` only apply to the Awtrix panel.
 
 Per-device quirks that the driver hides but callers should know about —
@@ -157,6 +162,54 @@ whose access log you can read and look for a request from the panel's address.
 A pod cannot be the file host unless the panel can route to it, so in practice
 the GIF lives on a LAN host (a NAS, Home Assistant's `/local`, or a small static
 server next to the panels).
+
+### QR codes
+
+```bash
+# a Wi-Fi join code for guests
+curl -sS -X POST http://displays.hcf/v1/devices/pixoo-64/qr \
+  -H 'Authorization: Bearer <token>' \
+  -d '{"wifi":{"ssid":"HCF-Guest","password":"guestwifi2026"},"duration_seconds":3600}'
+
+# a URL or any other text
+curl -sS -X POST http://displays.hcf/v1/devices/pixoo-64/qr \
+  -H 'Authorization: Bearer <token>' \
+  -d '{"text":"https://example.com/guest"}'
+```
+
+Set exactly one payload field. Each renders to the payload format a phone
+camera acts on, with the escaping and normalisation done here rather than left
+to the caller:
+
+| Field | Renders |
+| ----- | ------- |
+| `text` | The string as-is: a URL, a note, a phone number — whatever the scanner offers to open or search. |
+| `wifi` | `WIFI:T:<auth>;S:<ssid>;P:<password>;;` — `ssid`, `password`, `auth` (`WPA` for WPA2/WPA3, `WEP`, `nopass`) and `hidden`. A phone joins the network without typing a password. |
+| `contact` | A MECARD card — `name`, `org`, `tel`, `email`, `url`, `address`. |
+| `tel` | `tel:` with the number reduced to digits and a leading `+`. |
+| `sms` | `SMSTO:<number>:<message>`, a draft message. |
+| `email` | A `mailto:` link with an optional `subject` and `body`. |
+| `geo` | `geo:<lat>,<lon>`, with an optional `label` in the `?q=` query. |
+
+`ecc` sets the error-correction level (`L`, `M`, `Q` or `H`; default `M`) and
+`brightness` sets the backlight first, 0-100. The symbol stays until something
+else writes to the panel; `duration_seconds` additionally holds the weather idle
+loop off for that long, so it cannot repaint over a code guests are still
+scanning.
+
+**Size limit.** The panel is 64x64 and the symbol is drawn at one LED per
+module, so the largest symbol that fits is QR version 9 (53x53 modules) plus the
+spec's four-module quiet zone: 61x61 pixels. That caps a byte-mode payload at
+230 bytes with `L`, 180 with `M`, 130 with `Q` and 98 with `H`. Anything longer
+is a `400` with the size in the message.
+
+**Why one LED per module.** Scaling a symbol up to two LEDs per module is worse
+than it looks: the centre of an even-scaled module falls on the gap between the
+LEDs, and the symbol stops decoding. Light modules are lit and dark modules are
+off, because inverted symbols are rejected by ZXing-based scanners. Measured on
+a simulated panel (LED dot spread, camera blur, ZXing decode), the rendering
+decodes with margin at up to 0.4 module-widths of blur, at brightness 70-100 and
+with unlit modules still glowing slightly.
 
 ### Ready-made animations
 

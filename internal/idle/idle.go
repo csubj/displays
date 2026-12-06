@@ -93,6 +93,7 @@ type Loop struct {
 
 	mu         sync.Mutex
 	lastOther  time.Time // last non-idle write to the device
+	holdUntil  time.Time // hold asked for by that write, when longer than Hold
 	showing    string    // "<condition>-<tod>" currently on the panel, "" if displaced
 	special    string    // triggered condition, "" for none
 	specialEnd time.Time
@@ -120,16 +121,31 @@ type Status struct {
 	Holidays []string `json:"holidays,omitempty"`
 }
 
-// NoteWrite records that something other than the loop wrote to a device.
-// Wire it to httpapi.Server.OnWrite.
-func (l *Loop) NoteWrite(name string) {
+// NoteWrite records that something other than the loop wrote to a device, and
+// how long that write wants the panel kept: hold <= 0 means the configured
+// Hold, a longer hold is how a pinned image (a Wi-Fi QR code a guest scans)
+// stays up. Wire it to httpapi.Server.OnWrite.
+func (l *Loop) NoteWrite(name string, hold time.Duration) {
 	if name != l.Device {
 		return
 	}
 	l.mu.Lock()
 	l.lastOther = l.now()
+	l.holdUntil = time.Time{}
+	if hold > 0 {
+		l.holdUntil = l.lastOther.Add(hold)
+	}
 	l.showing = ""
 	l.mu.Unlock()
+}
+
+// heldLocked reports whether another writer still owns the panel: the hold it
+// asked for, or the configured hold after its write. Callers hold l.mu.
+func (l *Loop) heldLocked(now time.Time) bool {
+	if !l.holdUntil.IsZero() {
+		return now.Before(l.holdUntil)
+	}
+	return !l.lastOther.IsZero() && now.Sub(l.lastOther) < l.Hold
 }
 
 func (l *Loop) now() time.Time {
@@ -212,7 +228,7 @@ func (l *Loop) tick(ctx context.Context, roll bool) string {
 	l.paint.Lock()
 	defer l.paint.Unlock()
 	l.mu.Lock()
-	held := !l.lastOther.IsZero() && l.now().Sub(l.lastOther) < l.Hold
+	held := l.heldLocked(l.now())
 	l.mu.Unlock()
 	if held {
 		l.Log.Info("idle: panel in use, skipping", "device", l.Device)
@@ -240,6 +256,7 @@ func (l *Loop) Repaint(ctx context.Context) error {
 	defer l.paint.Unlock()
 	l.mu.Lock()
 	l.lastOther = time.Time{}
+	l.holdUntil = time.Time{}
 	l.mu.Unlock()
 	_, err := l.refresh(ctx, true)
 	return err
@@ -279,6 +296,7 @@ func (l *Loop) Trigger(ctx context.Context, condition string, d time.Duration) (
 	l.specialEnd = l.now().Add(d)
 	l.random = false
 	l.lastOther = time.Time{}
+	l.holdUntil = time.Time{}
 	end := l.specialEnd
 	l.mu.Unlock()
 	key, err := l.refresh(ctx, true)
@@ -296,6 +314,7 @@ func (l *Loop) Cancel(ctx context.Context) (string, error) {
 	l.mu.Lock()
 	l.special = ""
 	l.lastOther = time.Time{}
+	l.holdUntil = time.Time{}
 	l.mu.Unlock()
 	return l.refresh(ctx, true)
 }
@@ -322,8 +341,11 @@ func (l *Loop) Status() Status {
 			st.NextSunEvent = &t
 		}
 	}
-	if !l.lastOther.IsZero() && now.Sub(l.lastOther) < l.Hold {
+	if l.heldLocked(now) {
 		h := l.lastOther.Add(l.Hold)
+		if !l.holdUntil.IsZero() {
+			h = l.holdUntil
+		}
 		st.HeldUntil = &h
 	}
 	return st
@@ -393,7 +415,7 @@ func (l *Loop) refresh(ctx context.Context, force bool) (string, error) {
 	}
 	l.mu.Lock()
 	// A write that landed during the upload wins.
-	if l.lastOther.IsZero() || l.now().Sub(l.lastOther) >= l.Hold {
+	if !l.heldLocked(l.now()) {
 		l.showing = key
 	}
 	l.mu.Unlock()
