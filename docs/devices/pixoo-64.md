@@ -60,3 +60,12 @@ address rather than discover it.
   shows up in the file host's access log).
 - **The upload ceiling is 40 frames.** More than that and the panel stops
   answering; the driver rejects the request instead.
+- **QR codes go through the frame path.** There is no QR command on the local
+  API, so the symbol is rasterised at one LED per module and uploaded as a
+  single frame. That mapping is deliberate: two LEDs per module puts the centre
+  of each module on the dark gap between the LEDs, and ZXing-based scanners stop
+  reading the symbol. Light modules are lit and dark modules are off — inverted
+  symbols (lit modules on a dark background) are rejected. The weather idle loop
+  repaints the panel once its hold expires, so a QR code that should stay up for
+  guests needs a hold longer than `weather_idle.hold_minutes`; the `/qr` route
+  takes `duration_seconds` for exactly that.

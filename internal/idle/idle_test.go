@@ -51,13 +51,55 @@ func TestTick(t *testing.T) {
 	if got := l.Tick(ctx); got != "windy-night" || fr.uploads != 2 {
 		t.Fatalf("windy tick = %q uploads %d", got, fr.uploads)
 	}
-	l.NoteWrite("pixoo-64")
+	l.NoteWrite("pixoo-64", 0)
 	if got := l.Tick(ctx); got != "" || fr.uploads != 2 {
 		t.Fatalf("held tick = %q uploads %d", got, fr.uploads)
 	}
 	now = now.Add(6 * time.Minute)
 	if got := l.Tick(ctx); got != "windy-night" || fr.uploads != 3 {
 		t.Fatalf("after hold = %q uploads %d", got, fr.uploads)
+	}
+}
+
+// TestLongHold covers a write that asks to keep the panel longer than the
+// configured hold, which is how a pinned QR code survives the idle loop.
+func TestLongHold(t *testing.T) {
+	set, err := animset.Load(assets.Animations, assets.SeattleFerry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1_000_000, 0)
+	w := &fakeWeather{cur: weather.Current{WMOCode: 61, IsDay: true}}
+	fr := &fakeFramer{}
+	l := &Loop{Device: "pixoo-64", Framer: fr, Set: set, Weather: w,
+		Interval: 15 * time.Minute, Hold: 5 * time.Minute,
+		Log: slog.New(slog.NewTextHandler(io.Discard, nil)), Now: func() time.Time { return now }}
+	ctx := context.Background()
+
+	l.NoteWrite("pixoo-64", time.Hour)
+	if st := l.Status(); st.HeldUntil == nil || !st.HeldUntil.Equal(now.Add(time.Hour)) {
+		t.Fatalf("status held until %v, want %v", st.HeldUntil, now.Add(time.Hour))
+	}
+	now = now.Add(30 * time.Minute)
+	if got := l.Tick(ctx); got != "" || fr.uploads != 0 {
+		t.Fatalf("tick inside the requested hold = %q uploads %d", got, fr.uploads)
+	}
+	now = now.Add(31 * time.Minute)
+	if got := l.Tick(ctx); got != "rain-day" || fr.uploads != 1 {
+		t.Fatalf("tick after the requested hold = %q uploads %d", got, fr.uploads)
+	}
+
+	// A write with no hold falls back to the configured one.
+	l.NoteWrite("pixoo-64", 0)
+	if st := l.Status(); st.HeldUntil == nil || !st.HeldUntil.Equal(now.Add(5*time.Minute)) {
+		t.Fatalf("status held until %v, want %v", st.HeldUntil, now.Add(5*time.Minute))
+	}
+	// Repaint ignores the hold.
+	if err := l.Repaint(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if st := l.Status(); st.HeldUntil != nil {
+		t.Fatalf("repaint left a hold: %v", st.HeldUntil)
 	}
 }
 
@@ -111,7 +153,7 @@ func TestSpecials(t *testing.T) {
 		t.Fatal("unknown special accepted")
 	}
 	// A trigger paints immediately, even inside a hold.
-	l.NoteWrite("pixoo-64")
+	l.NoteWrite("pixoo-64", 0)
 	key, until, err := l.Trigger(ctx, "ufo-attack", 45*time.Minute)
 	if err != nil || key != "ufo-attack-day" || !until.Equal(now.Add(45*time.Minute)) {
 		t.Fatalf("trigger = %q %v %v", key, until, err)
@@ -247,7 +289,7 @@ func TestGateSkipsAndRepaint(t *testing.T) {
 	if _, _, err := l.Trigger(ctx, "ufo-attack", 30*time.Minute); err != nil {
 		t.Fatal(err)
 	}
-	l.NoteWrite("pixoo-64")
+	l.NoteWrite("pixoo-64", 0)
 	if err := l.Repaint(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -303,7 +345,7 @@ func TestHolidays(t *testing.T) {
 	}
 	// No weather: a holiday still paints.
 	l.Weather = failingWeather{}
-	l.NoteWrite("pixoo-64")
+	l.NoteWrite("pixoo-64", 0)
 	now = now.Add(6 * time.Minute)
 	if got := l.Tick(ctx); got != "christmas-day" {
 		t.Fatalf("holiday without weather = %q", got)

@@ -2,8 +2,8 @@ apiVersion: v2
 name: displays
 description: displayd, the HTTP control plane for the house pixel panels (Divoom Pixoo-64, Ulanzi TC002 / Awtrix NG)
 type: application
-version: 0.5.0
-appVersion: "0.5.0"
+version: 0.6.0
+appVersion: "0.6.0"
 home: https://github.com/csubj/displays
 sources:
   - https://github.com/csubj/displays

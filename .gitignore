@@ -28,6 +28,7 @@ config.local.json
 # Agent worktrees and scaffolding
 .worktrees/
 .pi/
+.playwright-mcp/
 
 # Planning artifacts (OpenSpec)
 openspec/

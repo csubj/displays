@@ -24,6 +24,7 @@ import (
 	"github.com/csubj/displays/internal/device"
 	"github.com/csubj/displays/internal/idle"
 	"github.com/csubj/displays/internal/panel"
+	"github.com/csubj/displays/internal/qr"
 	"github.com/csubj/displays/internal/transit"
 )
 
@@ -34,10 +35,12 @@ type Server struct {
 	token   string
 	log     *slog.Logger
 
-	// OnWrite, when set, is called with the device name after every
-	// successful write (text, clear, frames, gif). The idle loop uses it to
-	// stay off a panel that something else is using.
-	OnWrite func(device string)
+	// OnWrite, when set, is called with the device name and the hold the
+	// caller asked for after every successful write (text, clear, frames, gif,
+	// qr). The idle loop uses it to stay off a panel that something else is
+	// using, for longer than its configured hold when a write asks for one
+	// (a pinned QR code).
+	OnWrite func(device string, hold time.Duration)
 
 	// Idle maps a device name to its idle loop, for the /idle routes. Devices
 	// without a loop answer 404 there.
@@ -83,9 +86,9 @@ type IdleController interface {
 	Cancel(ctx context.Context) (string, error)
 }
 
-func (s *Server) noteWrite(name string) {
+func (s *Server) noteWrite(name string, hold time.Duration) {
 	if s.OnWrite != nil {
-		s.OnWrite(name)
+		s.OnWrite(name, hold)
 	}
 }
 
@@ -107,6 +110,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/devices/{name}/clear", s.handleClear)
 	mux.HandleFunc("POST /v1/devices/{name}/brightness", s.handleBrightness)
 	mux.HandleFunc("POST /v1/devices/{name}/frames", s.handleFrames)
+	mux.HandleFunc("POST /v1/devices/{name}/qr", s.handleQR)
 	mux.HandleFunc("POST /v1/devices/{name}/gif", s.handleGIF)
 	mux.HandleFunc("GET /v1/devices/{name}/idle", s.handleIdleStatus)
 	mux.HandleFunc("POST /v1/devices/{name}/idle/special", s.handleIdleTrigger)
@@ -267,7 +271,7 @@ func (s *Server) handleText(w http.ResponseWriter, r *http.Request) {
 		s.writeDeviceError(w, d.Name(), err)
 		return
 	}
-	s.noteWrite(d.Name())
+	s.noteWrite(d.Name(), hold)
 	writeJSON(w, http.StatusOK, map[string]any{"device": d.Name(), "status": "displayed"})
 }
 
@@ -284,7 +288,7 @@ func (s *Server) handleClear(w http.ResponseWriter, r *http.Request) {
 		s.writeDeviceError(w, d.Name(), err)
 		return
 	}
-	s.noteWrite(d.Name())
+	s.noteWrite(d.Name(), 0)
 	writeJSON(w, http.StatusOK, map[string]any{"device": d.Name(), "status": "cleared"})
 }
 
@@ -367,8 +371,174 @@ func (s *Server) handleFrames(w http.ResponseWriter, r *http.Request) {
 		s.writeDeviceError(w, d.Name(), err)
 		return
 	}
-	s.noteWrite(d.Name())
+	s.noteWrite(d.Name(), 0)
 	writeJSON(w, http.StatusOK, map[string]any{"device": d.Name(), "frames": len(frames)})
+}
+
+type qrWifi struct {
+	SSID     string `json:"ssid"`
+	Password string `json:"password"`
+	Auth     string `json:"auth"`
+	Hidden   bool   `json:"hidden"`
+}
+
+type qrContact struct {
+	Name    string `json:"name"`
+	Org     string `json:"org"`
+	Tel     string `json:"tel"`
+	Email   string `json:"email"`
+	URL     string `json:"url"`
+	Address string `json:"address"`
+}
+
+type qrSMS struct {
+	Number  string `json:"number"`
+	Message string `json:"message"`
+}
+
+type qrEmail struct {
+	To      string `json:"to"`
+	Subject string `json:"subject"`
+	Body    string `json:"body"`
+}
+
+type qrGeo struct {
+	Latitude  float64 `json:"latitude"`
+	Longitude float64 `json:"longitude"`
+	Label     string  `json:"label"`
+}
+
+type qrRequest struct {
+	// Text is any string to encode, including a URL. Exactly one of Text,
+	// Wifi, Contact, Tel, SMS, Email or Geo must be set.
+	Text    string     `json:"text"`
+	Wifi    *qrWifi    `json:"wifi"`
+	Contact *qrContact `json:"contact"`
+	Tel     string     `json:"tel"`
+	SMS     *qrSMS     `json:"sms"`
+	Email   *qrEmail   `json:"email"`
+	Geo     *qrGeo     `json:"geo"`
+	// ECC is the error-correction level: L, M, Q or H. Default M. A lower
+	// level fits a longer payload; a higher one survives more bloom.
+	ECC string `json:"ecc"`
+	// DurationSeconds holds the weather idle loop off the panel for this long.
+	// 0 means the configured weather_idle hold.
+	DurationSeconds int `json:"duration_seconds"`
+	// Brightness sets the backlight before the symbol is drawn, 0-100.
+	Brightness *int `json:"brightness"`
+}
+
+// handleQR draws a QR symbol through the frame path. There is no QR command on
+// either panel: the symbol is rasterised here at one pixel per module and
+// uploaded as a single frame, so the panel keeps showing it until something
+// else writes.
+func (s *Server) handleQR(w http.ResponseWriter, r *http.Request) {
+	d, ok := s.lookup(w, r)
+	if !ok {
+		return
+	}
+	framer, ok := d.(device.Framer)
+	if !ok {
+		writeError(w, http.StatusNotImplemented, fmt.Sprintf(
+			"device %q cannot upload frames, so it cannot show a QR code", d.Name()))
+		return
+	}
+	var req qrRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	level, err := qr.ParseLevel(req.ECC)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.DurationSeconds < 0 || req.DurationSeconds > 86400 {
+		writeError(w, http.StatusBadRequest, "duration_seconds must be 0-86400")
+		return
+	}
+	if req.Brightness != nil && (*req.Brightness < 0 || *req.Brightness > 100) {
+		writeError(w, http.StatusBadRequest, "brightness must be 0-100")
+		return
+	}
+
+	payload := qr.Payload{
+		Text: req.Text,
+		Tel:  req.Tel,
+	}
+	if req.Wifi != nil {
+		payload.Wifi = &qr.Wifi{
+			SSID:     req.Wifi.SSID,
+			Password: req.Wifi.Password,
+			Auth:     req.Wifi.Auth,
+			Hidden:   req.Wifi.Hidden,
+		}
+	}
+	if req.Contact != nil {
+		payload.Contact = &qr.Contact{
+			Name:    req.Contact.Name,
+			Org:     req.Contact.Org,
+			Tel:     req.Contact.Tel,
+			Email:   req.Contact.Email,
+			URL:     req.Contact.URL,
+			Address: req.Contact.Address,
+		}
+	}
+	if req.SMS != nil {
+		payload.SMS = &qr.SMS{Number: req.SMS.Number, Body: req.SMS.Message}
+	}
+	if req.Email != nil {
+		payload.Email = &qr.Email{To: req.Email.To, Subject: req.Email.Subject, Body: req.Email.Body}
+	}
+	if req.Geo != nil {
+		payload.Geo = &qr.Geo{
+			Latitude:  req.Geo.Latitude,
+			Longitude: req.Geo.Longitude,
+			Label:     req.Geo.Label,
+		}
+	}
+	text, err := payload.String()
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	sym, err := qr.Encode(text, level)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	width, height := framer.Size()
+	canvas, err := sym.Canvas(width, height)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	// One frame: the panel plays it as a one-frame animation, which is what
+	// makes a QR code stay put instead of scrolling or cycling.
+	frames := []device.Frame{{Width: width, Height: height, Pixels: canvas.RGB24()}}
+	hold := time.Duration(req.DurationSeconds) * time.Second
+	if req.Brightness != nil {
+		if err := d.SetBrightness(r.Context(), *req.Brightness); err != nil {
+			s.writeDeviceError(w, d.Name(), err)
+			return
+		}
+	}
+	if err := s.transient(r.Context(), d.Name(), hold, func(ctx context.Context) error {
+		return framer.SendFrames(ctx, frames, 0)
+	}); err != nil {
+		s.writeDeviceError(w, d.Name(), err)
+		return
+	}
+	s.noteWrite(d.Name(), hold)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"device":           d.Name(),
+		"status":           "displayed",
+		"payload":          text,
+		"modules":          sym.Modules(),
+		"pixels":           sym.Size(),
+		"ecc":              string(level),
+		"duration_seconds": req.DurationSeconds,
+	})
 }
 
 type gifRequest struct {
@@ -408,7 +578,7 @@ func (s *Server) handleGIF(w http.ResponseWriter, r *http.Request) {
 		s.writeDeviceError(w, d.Name(), err)
 		return
 	}
-	s.noteWrite(d.Name())
+	s.noteWrite(d.Name(), 0)
 	writeJSON(w, http.StatusOK, map[string]any{"device": d.Name(), "status": "playing", "url": raw})
 }
 
