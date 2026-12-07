@@ -71,3 +71,24 @@ func TestIdleRoutes(t *testing.T) {
 		t.Fatalf("no loop: %d", rec.Code)
 	}
 }
+
+type deliveryIdle struct{ fakeIdle }
+
+func (deliveryIdle) Status() idle.Status {
+	until := time.Date(2026, 12, 7, 12, 10, 0, 0, time.UTC)
+	return idle.Status{Device: "p", Delivery: "push", FallbackReason: "fetch timeout", HostedBackoffUntil: &until}
+}
+
+func TestIdleStatusDeliveryFields(t *testing.T) {
+	s := New(map[string]device.Device{"p": nopDevice{}}, "", nil)
+	s.Idle = map[string]IdleController{"p": &deliveryIdle{}}
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/v1/devices/p/idle", nil))
+	var got map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got["delivery"] != "push" || got["fallback_reason"] != "fetch timeout" || got["hosted_backoff_until"] != "2026-12-07T12:10:00Z" {
+		t.Fatalf("status JSON %s", rec.Body)
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"strings"
 
@@ -33,6 +34,11 @@ type File struct {
 	// BusBoards are named presets a client can show with
 	// POST /v1/devices/{name}/bus.
 	BusBoards []BusBoard `json:"bus_boards"`
+	// PublicBaseURL is the plain-http address at which the panels reach
+	// displayd, e.g. "http://displays.hcf". When set, animations are hosted
+	// at <base>/hosted/... and played by URL, with frame push as the
+	// fallback. Empty keeps push-only delivery.
+	PublicBaseURL string `json:"public_base_url"`
 
 	// TransitKey is the OneBusAway API key from DISPLAYS_TRANSIT_KEY. It is
 	// never read from the file and never serialised.
@@ -173,7 +179,36 @@ func Load(path string) (*File, error) {
 	if err := f.validateBusBoards(seen); err != nil {
 		return nil, err
 	}
+	base, err := normalizePublicBaseURL(f.PublicBaseURL)
+	if err != nil {
+		return nil, err
+	}
+	f.PublicBaseURL = base
 	return &f, nil
+}
+
+// normalizePublicBaseURL checks public_base_url: plain http (the Pixoo
+// firmware cannot download over TLS), a host, no query or fragment. A
+// trailing slash is dropped so paths can be appended. Empty stays empty.
+func normalizePublicBaseURL(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("config: public_base_url %q: %w", raw, err)
+	}
+	if u.Scheme != "http" {
+		return "", fmt.Errorf("config: public_base_url %q must use http (panels cannot download over https)", raw)
+	}
+	if u.Host == "" {
+		return "", fmt.Errorf("config: public_base_url %q has no host", raw)
+	}
+	if u.RawQuery != "" || u.Fragment != "" || u.ForceQuery || strings.Contains(raw, "#") {
+		return "", fmt.Errorf("config: public_base_url %q must not have a query or fragment", raw)
+	}
+	return strings.TrimRight(raw, "/"), nil
 }
 
 // validateBusBoards fills bus board defaults and rejects invalid presets.

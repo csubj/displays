@@ -122,6 +122,11 @@
         }
       }
     },
+    "publicBaseURL": {
+      "type": "string",
+      "description": "Plain-http address at which the panels reach displayd (e.g. http://displays.hcf); empty keeps push-only delivery.",
+      "pattern": "^(http://[^?#]+)?$"
+    },
     "service": {
       "type": "object",
       "properties": {

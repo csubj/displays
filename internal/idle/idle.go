@@ -42,6 +42,7 @@ import (
 
 	"github.com/csubj/displays/internal/animset"
 	"github.com/csubj/displays/internal/device"
+	"github.com/csubj/displays/internal/hosted"
 	"github.com/csubj/displays/internal/panel"
 	"github.com/csubj/displays/internal/weather"
 )
@@ -88,6 +89,11 @@ type Loop struct {
 	// a session starts.
 	Gate func(ctx context.Context, upload func(context.Context) error) error
 
+	// Delivery, when set, puts each loop on the panel: hosted by URL when
+	// configured, frame push otherwise or as the fallback. Nil pushes
+	// through Framer directly.
+	Delivery *hosted.Deliverer
+
 	// paint serialises Tick, Trigger and Cancel so two uploads never overlap.
 	paint sync.Mutex
 
@@ -99,6 +105,7 @@ type Loop struct {
 	specialEnd time.Time
 	random     bool             // the active special was rolled, not requested
 	reading    *weather.Current // last good weather reading (sun times, is_day)
+	delivery   *hosted.Result   // how the last loop reached the panel
 }
 
 // Status is the loop's current state, for the API.
@@ -119,6 +126,13 @@ type Status struct {
 	// special is up. Holidays lists every holiday condition when enabled.
 	Holiday  string   `json:"holiday,omitempty"`
 	Holidays []string `json:"holidays,omitempty"`
+	// Delivery is how the last loop reached the panel: "hosted" (the panel
+	// fetched it by URL) or "push" (frame upload). FallbackReason says why a
+	// configured hosted play was pushed instead, and HostedBackoffUntil when
+	// hosted playback is tried again.
+	Delivery           string     `json:"delivery,omitempty"`
+	FallbackReason     string     `json:"fallback_reason,omitempty"`
+	HostedBackoffUntil *time.Time `json:"hosted_backoff_until,omitempty"`
 }
 
 // NoteWrite records that something other than the loop wrote to a device, and
@@ -348,6 +362,13 @@ func (l *Loop) Status() Status {
 		}
 		st.HeldUntil = &h
 	}
+	if d := l.delivery; d != nil {
+		st.Delivery, st.FallbackReason = string(d.Via), d.Reason
+		if now.Before(d.BackoffUntil) {
+			until := d.BackoffUntil
+			st.HostedBackoffUntil = &until
+		}
+	}
 	return st
 }
 
@@ -395,10 +416,19 @@ func (l *Loop) refresh(ctx context.Context, force bool) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("load %s: %w", key, err)
 	}
-	if max := l.Framer.MaxFrames(); max > 0 && len(frames) > max {
-		frames = frames[:max]
+	res := hosted.Result{Via: hosted.ViaPush}
+	upload := func(ctx context.Context) error {
+		if l.Delivery != nil {
+			var err error
+			res, err = l.Delivery.Deliver(ctx, hosted.Paint{Frames: frames, Delay: delay})
+			return err
+		}
+		f := frames
+		if max := l.Framer.MaxFrames(); max > 0 && len(f) > max {
+			f = f[:max]
+		}
+		return l.Framer.SendFrames(ctx, f, delay)
 	}
-	upload := func(ctx context.Context) error { return l.Framer.SendFrames(ctx, frames, delay) }
 	if l.Gate != nil {
 		err = l.Gate(ctx, upload)
 	} else {
@@ -414,6 +444,7 @@ func (l *Loop) refresh(ctx context.Context, force bool) (string, error) {
 		return "", fmt.Errorf("upload %s: %w", key, err)
 	}
 	l.mu.Lock()
+	l.delivery = &res
 	// A write that landed during the upload wins.
 	if !l.heldLocked(l.now()) {
 		l.showing = key
@@ -421,7 +452,8 @@ func (l *Loop) refresh(ctx context.Context, force bool) (string, error) {
 	l.mu.Unlock()
 	l.Log.Info("idle: showing loop", "device", l.Device, "variant", key, "special", special != "",
 		"holiday", holiday != "" && special == "",
-		"wmo", w.WMOCode, "wind_kph", w.WindKPH)
+		"wmo", w.WMOCode, "wind_kph", w.WindKPH,
+		"delivery", res.Via, "fallback_reason", res.Reason, "took", res.Took)
 	return key, nil
 }
 

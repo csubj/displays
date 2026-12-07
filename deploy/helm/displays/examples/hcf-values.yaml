@@ -5,7 +5,7 @@ apiToken:
 devices:
   - name: pixoo-64
     kind: pixoo
-    address: 10.0.0.61
+    address: 192.168.1.225   # house VLAN, DHCP reservation
     width: 64
     height: 64
     timeoutSeconds: 5
@@ -36,6 +36,8 @@ busBoards:
       - id: "1_22630"          # 35th Ave SW & SW Elmgrove St, northbound Route 21
         label: 35th Elmgrove
         routes: ["21"]
+# The panel fetches hosted animations from the ingress over plain http.
+publicBaseURL: http://displays.hcf
 ingress:
   enabled: true
   className: traefik

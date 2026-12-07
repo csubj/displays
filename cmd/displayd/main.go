@@ -24,6 +24,7 @@ import (
 	"github.com/csubj/displays/internal/bussession"
 	"github.com/csubj/displays/internal/config"
 	"github.com/csubj/displays/internal/device"
+	"github.com/csubj/displays/internal/hosted"
 	"github.com/csubj/displays/internal/httpapi"
 	"github.com/csubj/displays/internal/idle"
 	"github.com/csubj/displays/internal/panel"
@@ -62,6 +63,7 @@ func run() error {
 	}
 
 	api := httpapi.New(devices, cfg.APIToken, log)
+	deliver := newDeliverers(cfg, devices, api)
 	var idleLoop *idle.Loop
 	if wi := cfg.WeatherIdle; wi != nil {
 		framer, ok := devices[wi.Device].(device.Framer)
@@ -75,6 +77,7 @@ func run() error {
 		idleLoop = &idle.Loop{
 			Device:   wi.Device,
 			Framer:   framer,
+			Delivery: deliver(wi.Device, framer),
 			Set:      set,
 			Weather:  weather.New(wi.Latitude, wi.Longitude),
 			Interval: time.Duration(wi.IntervalMinutes) * time.Minute,
@@ -88,7 +91,7 @@ func run() error {
 		api.OnWrite = idleLoop.NoteWrite
 		api.Idle = map[string]httpapi.IdleController{wi.Device: idleLoop}
 	}
-	if err := wireBusBoards(cfg, devices, api, idleLoop, log); err != nil {
+	if err := wireBusBoards(cfg, devices, api, idleLoop, deliver, log); err != nil {
 		return err
 	}
 
@@ -107,7 +110,8 @@ func run() error {
 	for n, d := range devices {
 		names = append(names, fmt.Sprintf("%s(%s)", n, d.Kind()))
 	}
-	log.Info("displayd starting", "listen", listen, "devices", names, "auth", cfg.APIToken != "")
+	log.Info("displayd starting", "listen", listen, "devices", names, "auth", cfg.APIToken != "",
+		"public_base_url", cfg.PublicBaseURL)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -139,7 +143,8 @@ func run() error {
 
 // wireBusBoards gives every panel that has a bus board (and the weather idle
 // panel) a content arbiter, and a bus session manager for its presets.
-func wireBusBoards(cfg *config.File, devices map[string]device.Device, api *httpapi.Server, idleLoop *idle.Loop, log *slog.Logger) error {
+func wireBusBoards(cfg *config.File, devices map[string]device.Device, api *httpapi.Server, idleLoop *idle.Loop,
+	deliver func(string, device.Framer) *hosted.Deliverer, log *slog.Logger) error {
 	api.Panels = map[string]*panel.Arbiter{}
 	arbiter := func(name string) *panel.Arbiter {
 		if a, ok := api.Panels[name]; ok {
@@ -179,7 +184,8 @@ func wireBusBoards(cfg *config.File, devices map[string]device.Device, api *http
 				return fmt.Errorf("config: bus board %q: device %q does not accept frame uploads", b.Name, b.Device)
 			}
 			m = &bussession.Manager{Device: b.Device, Framer: framer, Arbiter: arbiter(b.Device),
-				Transit: client, Backgrounds: bg, Boards: map[string]config.BusBoard{}, Log: log}
+				Transit: client, Backgrounds: bg, Boards: map[string]config.BusBoard{}, Log: log,
+				Delivery: deliver(b.Device, framer)}
 			if idleLoop != nil && idleLoop.Device == b.Device {
 				m.Weather = idleLoop.Reading
 			}
@@ -192,6 +198,31 @@ func wireBusBoards(cfg *config.File, devices map[string]device.Device, api *http
 		log.Info("bus boards enabled", "device", name, "boards", m.BoardNames())
 	}
 	return nil
+}
+
+// newDeliverers returns a constructor for the one Deliverer per panel that
+// the idle loop and bus sessions share, so a hosted failure backs off the
+// panel for both. With public_base_url set, the hosted store is served by the
+// API and panels that can play a URL get hosted playback; otherwise every
+// Deliverer only pushes.
+func newDeliverers(cfg *config.File, devices map[string]device.Device, api *httpapi.Server) func(string, device.Framer) *hosted.Deliverer {
+	var store *hosted.Store
+	if cfg.PublicBaseURL != "" {
+		store = &hosted.Store{}
+		api.Hosted = store
+	}
+	made := map[string]*hosted.Deliverer{}
+	return func(name string, framer device.Framer) *hosted.Deliverer {
+		if d, ok := made[name]; ok {
+			return d
+		}
+		d := &hosted.Deliverer{Device: name, Framer: framer, Store: store, BaseURL: cfg.PublicBaseURL}
+		if p, ok := devices[name].(device.GIFPlayer); ok && store != nil {
+			d.Player = p
+		}
+		made[name] = d
+		return d
+	}
 }
 
 func envOr(key, def string) string {

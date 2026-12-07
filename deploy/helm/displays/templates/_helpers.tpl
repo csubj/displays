@@ -103,5 +103,6 @@ offending value so a bad release never reaches a pod restart loop.
 {{- $_ := set $cfg "bus_boards" $boards -}}
 {{- $_ := set $cfg "transit" (dict "base_url" .Values.transit.baseUrl "timeout_seconds" (int (.Values.transit.timeoutSeconds | default 10))) -}}
 {{- end -}}
+{{- with .Values.publicBaseURL }}{{ $_ := set $cfg "public_base_url" . }}{{ end -}}
 {{- toPrettyJson $cfg -}}
 {{- end -}}
