@@ -17,6 +17,7 @@ import (
 	"github.com/csubj/displays/internal/busboard"
 	"github.com/csubj/displays/internal/config"
 	"github.com/csubj/displays/internal/device"
+	"github.com/csubj/displays/internal/hosted"
 	"github.com/csubj/displays/internal/panel"
 	"github.com/csubj/displays/internal/transit"
 	"github.com/csubj/displays/internal/weather"
@@ -55,6 +56,10 @@ type Manager struct {
 	// Wait sleeps for d or until ctx ends; tests replace it to drive a fake
 	// clock. Default: a real timer.
 	Wait func(ctx context.Context, d time.Duration) bool
+	// Delivery, when set, puts each board on the panel: hosted by URL when
+	// configured, frame push otherwise or as the fallback. Nil pushes
+	// through Framer directly.
+	Delivery *hosted.Deliverer
 
 	mu  sync.Mutex
 	cur *run
@@ -75,6 +80,11 @@ type Status struct {
 	LastError      string     `json:"last_error,omitempty"`
 	Overlay        string     `json:"overlay"`
 	Boards         []string   `json:"boards"`
+	// Delivery is how the last board reached the panel ("hosted" or
+	// "push"); FallbackReason and HostedBackoffUntil as in idle.Status.
+	Delivery           string     `json:"delivery,omitempty"`
+	FallbackReason     string     `json:"fallback_reason,omitempty"`
+	HostedBackoffUntil *time.Time `json:"hosted_backoff_until,omitempty"`
 }
 
 type run struct {
@@ -91,6 +101,7 @@ type run struct {
 	lastPaint time.Time
 	clock     busboard.ClockOffset
 	upload    *busboard.UploadEstimate
+	delivery  *hosted.Result
 }
 
 func (m *Manager) now() time.Time {
@@ -217,6 +228,13 @@ func (m *Manager) Status() Status {
 		st.LastPaint = &lp
 	}
 	st.LastError = r.lastError
+	if d := r.delivery; d != nil {
+		st.Delivery, st.FallbackReason = string(d.Via), d.Reason
+		if m.now().Before(d.BackoffUntil) {
+			until := d.BackoffUntil
+			st.HostedBackoffUntil = &until
+		}
+	}
 	st.ClockOffsetMS = r.clock.Get().Milliseconds()
 	now := m.now().Add(r.clock.Get())
 	var oldest time.Time
@@ -312,7 +330,13 @@ func (m *Manager) step(ctx context.Context, r *run, planner busboard.Planner, fe
 		return shown, shownBG
 	}
 	start := time.Now()
+	res := hosted.Result{Via: hosted.ViaPush}
 	err = m.Arbiter.Paint(ctx, panel.OwnerSession, func(ctx context.Context) error {
+		if m.Delivery != nil {
+			var err error
+			res, err = m.Delivery.Deliver(ctx, hosted.Paint{Frames: frames, Delay: delay})
+			return err
+		}
 		return m.Framer.SendFrames(ctx, frames, delay)
 	})
 	if errors.Is(err, panel.ErrNotOwner) || ctx.Err() != nil {
@@ -323,9 +347,17 @@ func (m *Manager) step(ctx context.Context, r *run, planner busboard.Planner, fe
 		m.log().Warn("bus: upload failed", "device", m.Device, "error", err)
 		return shown, shownBG
 	}
-	if m.Now == nil {
+	switch {
+	case m.Delivery != nil:
+		// Play command to confirmed fetch (hosted), or to the end of the
+		// push, on the deliverer's clock.
+		r.upload.Observe(res.Took)
+	case m.Now == nil:
 		r.upload.Observe(time.Since(start))
 	}
+	r.mu.Lock()
+	r.delivery = &res
+	r.mu.Unlock()
 	land := m.now().Add(offset)
 	capFrom := now
 	if !dec.Regular && shown != nil {

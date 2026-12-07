@@ -63,6 +63,15 @@ busBoards: []
 #        label: 35th Elmgrove
 #        routes: ["21"]
 
+# Plain-http address at which the panels reach displayd, for example the
+# ingress host "http://displays.hcf" (the ingress must serve it on the http
+# entrypoint without an https redirect; the Pixoo cannot download over TLS).
+# When set, the weather loop and bus boards host their animations at
+# <publicBaseURL>/hosted/... and the panel downloads and loops them, with a
+# frame push as the fallback when the panel does not fetch within 10 s.
+# Empty keeps push-only delivery.
+publicBaseURL: ""
+
 service:
   port: 80
 

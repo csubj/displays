@@ -104,3 +104,35 @@ func TestTransitKeyNotInConfigFile(t *testing.T) {
 		t.Fatalf("error leaks the env key: %v", err)
 	}
 }
+
+func TestPublicBaseURL(t *testing.T) {
+	cases := []struct {
+		in, want, errHas string
+	}{
+		{in: "", want: ""},
+		{in: "http://displays.hcf", want: "http://displays.hcf"},
+		{in: "http://displays.hcf/", want: "http://displays.hcf"},
+		{in: "http://10.0.0.200:8080/displays/", want: "http://10.0.0.200:8080/displays"},
+		{in: "https://displays.hcf", errHas: "http"},
+		{in: "http://displays.hcf/?a=1", errHas: "query"},
+		{in: "http://displays.hcf/#x", errHas: "fragment"},
+		{in: "http:///nohost", errHas: "host"},
+		{in: "displays.hcf", errHas: "http"},
+	}
+	for _, c := range cases {
+		f, err := load(t, `{`+devicesJSON+`,"public_base_url":"`+c.in+`"}`)
+		if c.errHas != "" {
+			if err == nil || !strings.Contains(err.Error(), "public_base_url") || !strings.Contains(err.Error(), c.errHas) {
+				t.Errorf("%q: err = %v, want one naming public_base_url and %q", c.in, err, c.errHas)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("%q: %v", c.in, err)
+			continue
+		}
+		if f.PublicBaseURL != c.want {
+			t.Errorf("%q: got %q, want %q", c.in, f.PublicBaseURL, c.want)
+		}
+	}
+}

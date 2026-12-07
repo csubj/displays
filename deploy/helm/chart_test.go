@@ -70,6 +70,9 @@ func TestExampleConfigLoads(t *testing.T) {
 		cfg.WeatherIdle.Holidays == nil || !*cfg.WeatherIdle.Holidays {
 		t.Fatalf("unexpected config %+v", cfg)
 	}
+	if cfg.PublicBaseURL != "http://displays.hcf" {
+		t.Errorf("public_base_url = %q, want http://displays.hcf", cfg.PublicBaseURL)
+	}
 	home, ok := cfg.BusBoard("home")
 	if !ok || home.Device != "pixoo-64" || home.PollSeconds != 30 || len(home.Stops) != 1 ||
 		home.Stops[0].ID != "1_22630" || home.Stops[0].Routes[0] != "21" || cfg.Transit.TimeoutSeconds != 10 {
@@ -90,7 +93,7 @@ func TestInvariants(t *testing.T) {
 	for _, want := range []string{
 		"replicas: 1", "type: Recreate", "runAsNonRoot: true", "readOnlyRootFilesystem: true",
 		"allowPrivilegeEscalation: false", "key: nvidia.com/gpu.present", "optional: true",
-		"checksum/config:", "cidr: 10.0.0.61/32", "port: 443",
+		"checksum/config:", "cidr: 192.168.1.225/32", "port: 443",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("rendered chart lacks %q", want)
@@ -105,6 +108,9 @@ func TestDefaultsAreNarrow(t *testing.T) {
 	}
 	if strings.Contains(out, "port: 443") || strings.Contains(out, "weather_idle") {
 		t.Error("weather egress/config rendered while weatherIdle disabled")
+	}
+	if strings.Contains(out, "public_base_url") {
+		t.Error("public_base_url rendered while publicBaseURL is empty")
 	}
 }
 
@@ -157,6 +163,7 @@ func TestRejects(t *testing.T) {
 			"busBoards[0].name=home,busBoards[0].device=tc,busBoards[0].stops[0].id=s1,busBoards[0].stops[0].label=X"},
 		"transit.existingSecret": {"--set", base + ",transit.existingSecret=,busBoards[0].name=home,busBoards[0].device=pixoo,busBoards[0].stops[0].id=s1,busBoards[0].stops[0].label=X"},
 		"stops":                  {"--set", base, "-f", noStops}, // wording differs between helm 3 and 4
+		"publicBaseURL":          {"--set", base + ",publicBaseURL=https://displays.hcf"},
 	}
 	for want, args := range cases {
 		out, err := render(t, args...)

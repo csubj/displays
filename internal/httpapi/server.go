@@ -22,6 +22,7 @@ import (
 
 	"github.com/csubj/displays/internal/bussession"
 	"github.com/csubj/displays/internal/device"
+	"github.com/csubj/displays/internal/hosted"
 	"github.com/csubj/displays/internal/idle"
 	"github.com/csubj/displays/internal/panel"
 	"github.com/csubj/displays/internal/qr"
@@ -56,6 +57,10 @@ type Server struct {
 	// Stops finds stops near a coordinate for GET /v1/bus/stops; nil when no
 	// transit client is configured.
 	Stops StopFinder
+
+	// Hosted, when set, is served at GET /hosted/{device}/{key}.gif for the
+	// panels to fetch, without the bearer token.
+	Hosted *hosted.Store
 }
 
 // BusController is the part of bussession.Manager the API drives.
@@ -119,6 +124,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/devices/{name}/bus", s.handleBusStatus)
 	mux.HandleFunc("DELETE /v1/devices/{name}/bus", s.handleBusStop)
 	mux.HandleFunc("GET /v1/bus/stops", s.handleBusStops)
+	if s.Hosted != nil {
+		mux.Handle(hosted.Pattern, hosted.Handler(s.Hosted))
+	}
 	return s.withAuth(s.withLogging(mux))
 }
 
@@ -129,7 +137,9 @@ func (s *Server) withAuth(next http.Handler) http.Handler {
 		return next
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/healthz" {
+		// /hosted/ is fetched by the panel itself, which cannot send a token;
+		// it is read-only and serves only displayd's own rendered GIFs.
+		if r.URL.Path == "/healthz" || strings.HasPrefix(r.URL.Path, "/hosted/") {
 			next.ServeHTTP(w, r)
 			return
 		}

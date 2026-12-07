@@ -258,6 +258,46 @@ whole number of passes per loop, so the animation does not jump when the panel
 restarts it. Adding a scene is a small module in `tools/pixelframes/scenes/`; see
 [`tools/pixelframes/README.md`](tools/pixelframes/README.md).
 
+### Hosted playback
+
+By default every animation the weather loop or a bus board shows is pushed to
+the Pixoo frame by frame: about 9 s for 40 frames, with no picture while it
+uploads. Set `public_base_url` to an address at which the **panel** can reach
+displayd over plain http, and displayd hosts the animation instead and lets
+the panel download and loop it:
+
+```json
+"public_base_url": "http://displays.hcf"
+```
+
+(Helm: `publicBaseURL`.) For each paint, displayd encodes the frames as a GIF
+and serves it, unauthenticated and read-only, at
+`GET /hosted/{device}/{key}.gif`. It then sends `Device/PlayTFGif` with a
+one-time URL (`?n=<play>`). A paint counts as delivered only when displayd
+sees the panel download that URL in full, because the panel acknowledges the
+play command even when the download fails. If no download arrives within
+10 s, the same frames are pushed as before, and hosting is retried after
+10 minutes. The URL must be `http` (the Pixoo cannot download over TLS),
+the ingress must serve it without an https redirect, and the panel's DNS
+must resolve the host; see [`docs/networking.md`](docs/networking.md).
+
+The GIF has one global palette and no transparency, and every frame after
+the first is cropped to what changed. A board over 256 colours (the
+rain-night and fog bus boards) has its closest colours merged, a few RGB
+steps at most; anything that would need a bigger shift is pushed instead.
+
+The idle and bus status report how the current picture got there:
+
+```bash
+curl -sS http://displays.hcf/v1/devices/pixoo-64/idle
+# ..."delivery":"hosted"}
+# or, after a fallback:
+# ..."delivery":"push","fallback_reason":"fetch timeout",
+#    "hosted_backoff_until":"2026-12-07T05:10:00Z"}
+```
+
+`GET /v1/devices/pixoo-64/bus` carries the same three fields.
+
 ### Weather idle loop
 
 With a `weather_idle` block in the config, displayd keeps the seattle-ferry
