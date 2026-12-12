@@ -18,6 +18,32 @@ app.kubernetes.io/version: {{ .Values.image.tag | default .Chart.AppVersion | qu
 app.kubernetes.io/managed-by: {{ .Release.Service }}
 helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
 {{- end -}}
+{{- define "displays.brightnessLabels" -}}
+{{ include "displays.selectorLabels" . }}
+app.kubernetes.io/component: brightness-schedule
+app.kubernetes.io/version: {{ .Values.image.tag | default .Chart.AppVersion | quote }}
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
+{{- end -}}
+
+{{/*
+Pod labels for the brightness jobs: deliberately no app.kubernetes.io/instance.
+The egress NetworkPolicy selects the displayd pods by name+instance and allows
+only the panel IPs, cluster DNS and public HTTPS; these jobs talk to the
+in-cluster Service, so they must stay outside that selector.
+*/}}
+{{- define "displays.brightnessPodLabels" -}}
+app.kubernetes.io/name: {{ .Chart.Name }}
+app.kubernetes.io/component: brightness-schedule
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
+{{- end -}}
+
+{{/* "HH:MM" wall-clock transition -> daily cron "M H * * *". */}}
+{{- define "displays.brightnessCron" -}}
+{{- $p := splitList ":" . -}}
+{{- printf "%d %d * * *" (int (index $p 1)) (int (index $p 0)) -}}
+{{- end -}}
 
 {{/*
 Cross-field checks a JSON schema cannot express. Fails the render with the
@@ -62,6 +88,16 @@ offending value so a bad release never reaches a pod restart loop.
 {{- end -}}
 {{- if and .Values.busBoards (not .Values.transit.existingSecret) -}}
 {{- fail "busBoards need transit.existingSecret: a Secret holding the OneBusAway key" -}}
+{{- end -}}
+{{- with .Values.brightnessSchedule -}}
+{{- if .enabled -}}
+{{- if not (hasKey $seen .device) -}}
+{{- fail (printf "brightnessSchedule.device %q is not in devices" .device) -}}
+{{- end -}}
+{{- if eq .nightStart .nightEnd -}}
+{{- fail "brightnessSchedule: nightStart and nightEnd must differ" -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 
