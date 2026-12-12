@@ -1,0 +1,89 @@
+{{- if .Values.brightnessSchedule.enabled }}
+{{- $bs := .Values.brightnessSchedule -}}
+{{- $url := printf "http://%s.%s.svc.cluster.local:%d/v1/devices/%s/brightness" (include "displays.fullname" .) .Release.Namespace (int .Values.service.port) $bs.device -}}
+{{- $token := .Values.apiToken.existingSecret -}}
+# Night dimming as API clients: displayd has no scheduler of its own, so two
+# CronJobs set the panel's backlight at the local-time transitions. Brightness
+# is a panel-side setting nothing else in the chart changes (the weather loop,
+# bus boards and frame pushes all leave it alone), so the two jobs are enough:
+# they survive displayd restarts, the panel keeps the value across its own
+# power cycles, and a manual brightness API call holds until the next
+# transition. The token is optional, exactly as in the Deployment: with no
+# Secret the API runs without auth and the jobs send no header.
+{{- range $job := list
+    (dict "suffix" "night" "time" $bs.nightStart "percent" $bs.nightPercent "container" "dim")
+    (dict "suffix" "day" "time" $bs.nightEnd "percent" $bs.dayPercent "container" "restore") }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "displays.fullname" $ }}-brightness-{{ $job.suffix }}
+  labels:
+    {{- include "displays.brightnessLabels" $ | nindent 4 }}
+spec:
+  schedule: {{ include "displays.brightnessCron" $job.time | quote }}
+  timeZone: {{ $bs.timeZone | quote }}
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 300
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      # A failure here is a real one (displayd down, panel offline); two
+      # retries cover a pod that is still rolling.
+      backoffLimit: 2
+      activeDeadlineSeconds: 60
+      ttlSecondsAfterFinished: 3600
+      template:
+        metadata:
+          labels:
+            {{- include "displays.brightnessPodLabels" $ | nindent 12 }}
+        spec:
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: {{ $job.container }}
+              # Pinned like the bus-schedule clients; curl needs no writable
+              # files, so the read-only root and dropped capabilities hold.
+              image: curlimages/curl:8.23.0
+              command: ["/bin/sh", "-c"]
+              args:
+                - |
+                  set -eu
+                  if [ -n "${DISPLAYS_API_TOKEN:-}" ]; then
+                    set -- -H "Authorization: Bearer ${DISPLAYS_API_TOKEN}"
+                  else
+                    set --
+                  fi
+                  curl -fsS --max-time 20 "$@" \
+                    -H 'Content-Type: application/json' \
+                    -X POST {{ $url }} \
+                    -d '{"percent":{{ $job.percent }}}'
+                  echo
+              {{- if $token }}
+              env:
+                - name: DISPLAYS_API_TOKEN
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ $token }}
+                      key: {{ $.Values.apiToken.key }}
+                      optional: true
+              {{- end }}
+              resources:
+                requests:
+                  cpu: 10m
+                  memory: 16Mi
+                limits:
+                  memory: 64Mi
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+{{- end }}
+{{- end }}

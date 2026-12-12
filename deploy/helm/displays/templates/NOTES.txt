@@ -5,3 +5,6 @@ In-cluster API: http://{{ include "displays.fullname" . }}.{{ .Release.Namespace
 {{- if .Values.weatherIdle.enabled }}
 Weather idle loop: {{ .Values.weatherIdle.device }} every {{ .Values.weatherIdle.intervalMinutes }}m
 {{- end }}
+{{- if .Values.brightnessSchedule.enabled }}
+Brightness schedule: {{ .Values.brightnessSchedule.device }} at {{ .Values.brightnessSchedule.nightPercent }}% from {{ .Values.brightnessSchedule.nightStart }} to {{ .Values.brightnessSchedule.nightEnd }} ({{ .Values.brightnessSchedule.timeZone }}), {{ .Values.brightnessSchedule.dayPercent }}% the rest of the day
+{{- end }}

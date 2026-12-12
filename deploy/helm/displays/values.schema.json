@@ -122,6 +122,40 @@
         }
       }
     },
+    "brightnessSchedule": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "device": {
+          "type": "string"
+        },
+        "nightPercent": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "dayPercent": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "nightStart": {
+          "type": "string",
+          "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$"
+        },
+        "nightEnd": {
+          "type": "string",
+          "pattern": "^([01][0-9]|2[0-3]):[0-5][0-9]$"
+        },
+        "timeZone": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
     "publicBaseURL": {
       "type": "string",
       "description": "Plain-http address at which the panels reach displayd (e.g. http://displays.hcf); empty keeps push-only delivery.",

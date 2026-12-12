@@ -37,10 +37,11 @@ the single writer that owns the connection to each panel.
 | QR codes | Wi-Fi join codes, URLs and arbitrary text, contacts, phone numbers, SMS and email drafts, and map pins, rasterised to the panel's matrix. |
 | Probes | Read-only per-panel health checks (`?probe=1`) that prove the address still points at the expected device kind. |
 | Weather idle loop | Optional background loop that reads Open-Meteo (no API key), maps the reading to a bundled animation and repaints the panel, backing off after any API write. |
+| Brightness schedule | Optional chart-rendered CronJobs dim one panel at night and restore it in the morning — configurable times, percentages and time zone — as clients of the brightness API; displayd itself stays scheduler-free. |
 | Animation asset set | Embedded manifest plus GIFs; a Go package turns a forecast reading into the loop to show, and never hard-codes file names. |
 | Frame generator | Dependency-free Python tool that renders scenes, looping GIFs and the exact JSON body the frames endpoint accepts. |
 | Auth | Optional bearer token on every `/v1` route; `/healthz` stays open for probes. |
-| Deployment | Helm chart that renders ConfigMap, Deployment, Service, optional Ingress and a NetworkPolicy fenced to the configured panel IPs; image and chart published to GHCR on a tag. |
+| Deployment | Helm chart that renders ConfigMap, Deployment, Service, optional Ingress, optional brightness-schedule CronJobs and a NetworkPolicy fenced to the configured panel IPs; image and chart published to GHCR on a tag. |
 
 ### Supported panels
 
@@ -60,8 +61,9 @@ HTTP layer already reports `501` for operations a panel cannot do.
   yet (the TC002 driver returns `501` for both).
 - QR codes: implemented for the Pixoo-64 through the frame path. The panel has
   no QR command; the symbol is rasterised here and uploaded as a frame.
-- Scheduling / event sources: not yet. Callers drive the API, apart from the
-  optional weather idle loop.
+- Scheduling / event sources: displayd itself has none — callers drive the API,
+  apart from the optional weather idle loop. The chart can render
+  brightness-schedule CronJobs (night dimming) as API clients.
 
 ## Documentation
 
@@ -508,7 +510,8 @@ helm upgrade --install displays deploy/helm/displays \
 ```
 
 The chart (`deploy/helm/displays`) renders the ConfigMap, Deployment, Service,
-optional Ingress and NetworkPolicy from values; `examples/hcf-values.yaml` holds
+optional Ingress, optional brightness-schedule CronJobs and NetworkPolicy from
+values; `examples/hcf-values.yaml` holds
 the house's panels, location and hostnames. It never renders a Secret: the API
 token is read from `apiToken.existingSecret` (optional, so a missing Secret just
 disables auth). One replica, `Recreate`, the security contexts and the GPU-node
@@ -537,6 +540,34 @@ the NetworkPolicy IP. The probe is a read-only command on each panel
 (`Channel/GetIndex` for the Pixoo, `GET /api/v1/device` for Awtrix), so it also
 proves the IP still points at the right kind of device.
 
+### Night brightness
+
+`brightnessSchedule` renders two CronJobs that call the brightness API at
+local-time transitions — `nightPercent` at `nightStart`, `dayPercent` at
+`nightEnd` (the window may cross midnight):
+
+```yaml
+brightnessSchedule:
+  enabled: true
+  device: pixoo-64
+  nightPercent: 10
+  dayPercent: 100
+  nightStart: "22:00"
+  nightEnd: "07:00"
+  timeZone: America/Los_Angeles   # IANA zone; cluster clocks are usually UTC
+```
+
+displayd has no scheduler of its own: the jobs are API clients, and brightness
+is a panel-side setting nothing else in the chart changes, so the two
+transitions are enough — they survive displayd restarts, the panel keeps the
+value across its own power cycles, and a manual
+`POST /v1/devices/<name>/brightness` holds until the next transition. Both
+panel kinds support it (Awtrix maps 0-100 onto its 0-255 setting).
+
+The job pods deliberately carry no `app.kubernetes.io/instance` label: the
+egress NetworkPolicy selects the displayd pods by name+instance and allows
+only the panel IPs, DNS and public HTTPS, while the jobs talk to the
+in-cluster Service.
 ## Release
 
 CI (`.github/workflows/ci.yml`) runs on every push to `main` and every pull

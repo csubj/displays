@@ -63,6 +63,25 @@ busBoards: []
 #        label: 35th Elmgrove
 #        routes: ["21"]
 
+# Night dimming: two CronJobs call POST /v1/devices/<device>/brightness at
+# local-time transitions — nightPercent at nightStart, dayPercent at nightEnd.
+# displayd itself has no scheduler; the jobs are API clients. Brightness is a
+# panel-side setting that nothing else in the chart changes, so the two
+# transitions are enough: they survive displayd restarts, the panel keeps the
+# value across its own power cycles, and a manual brightness API call holds
+# until the next transition. The window may cross midnight.
+brightnessSchedule:
+  enabled: false
+  device: ""
+  nightPercent: 10
+  dayPercent: 100
+  # Wall-clock "HH:MM" (24 h, zero-padded), in timeZone below.
+  nightStart: "22:00"
+  nightEnd: "07:00"
+  # IANA time zone for both schedules (CronJob timeZone). Cluster clocks are
+  # usually UTC; set the panel's local zone here.
+  timeZone: UTC
+
 # Plain-http address at which the panels reach displayd, for example the
 # ingress host "http://displays.hcf" (the ingress must serve it on the http
 # entrypoint without an https redirect; the Pixoo cannot download over TLS).

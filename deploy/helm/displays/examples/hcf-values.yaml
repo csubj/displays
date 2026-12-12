@@ -36,6 +36,15 @@ busBoards:
       - id: "1_22630"          # 35th Ave SW & SW Elmgrove St, northbound Route 21
         label: 35th Elmgrove
         routes: ["21"]
+# Night dimming: 10% at 22:00 house time, back to 100% at 07:00.
+brightnessSchedule:
+  enabled: true
+  device: pixoo-64
+  nightPercent: 10
+  dayPercent: 100
+  nightStart: "22:00"
+  nightEnd: "07:00"
+  timeZone: America/Los_Angeles
 # The panel fetches hosted animations from the ingress over plain http.
 publicBaseURL: http://displays.hcf
 ingress:
